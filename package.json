@@ -1,0 +1,26 @@
+{
+  "name": "bloom-manifesto",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/bot.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc --noEmit && npm test",
+    "register": "node --env-file-if-exists=.env src/register.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "discord.js": "14.29.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3"
+  }
+}
