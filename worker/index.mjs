@@ -46,7 +46,7 @@ export async function maintain(e) {
     ),
   ]);
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
-  const key = e.GUILD_ID + ":3";
+  const key = e.GUILD_ID + ":4";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -209,15 +209,16 @@ export function validate(ch, g, roles, me, inboxRole) {
   } else {
     const role = roles.find((r) => r.id === inboxRole);
     check(
-      role &&
-        !role.managed &&
-        role.id !== g &&
-        (perms([role.id]) & (V | H)) === (V | H),
+      inboxRole === "owner" ||
+        (role &&
+          !role.managed &&
+          role.id !== g &&
+          (perms([role.id]) & (V | H)) === (V | H)),
       "Choose a moderator role with access to reports.",
     );
     const allowed = [
       me.user.id,
-      role.id,
+      role?.id,
       ...roles.filter((r) => r.tags?.bot_id === me.user.id).map((r) => r.id),
     ];
     check(
@@ -251,12 +252,20 @@ export async function handle(e, i) {
   const options = Object.fromEntries(
     (d.options || []).map((x) => [x.name, x.value]),
   );
-  const cmd = i.type === 5 ? "submit" : i.type === 3 ? "confirm" : d.name;
+  const reportForm =
+    i.type === 5 && /^flag:[0-9]+:[0-9A-Za-z]+$/.test(d.custom_id);
+  const cmd = reportForm
+    ? "report"
+    : i.type === 5
+      ? "submit"
+      : i.type === 3
+        ? "confirm"
+        : d.name;
   if (cmd === "privacy") return privateData(privacy);
   if (cmd === "setup") {
     check(BigInt(i.member.permissions) & 40n, "Manage Server required.");
-    const { feed, reports = null, moderators = "owner" } = options;
-    check(feed !== reports);
+    const { feed, logs: reports = null, moderators = "owner" } = options;
+    check(feed !== reports, "Choose a separate private logs channel.");
     await channel(e, g, feed);
     if (moderators !== "owner") {
       const roles = await api(e, "/guilds/" + g + "/roles");
@@ -275,7 +284,7 @@ export async function handle(e, i) {
       moderators,
     ).run();
     return privateData(
-      `Ready in <#${feed}>. Access: ${moderators === "owner" ? "server owner only" : "<@&" + moderators + ">"}. Use /reports privately.`,
+      `Ready in <#${feed}>. Access: ${moderators === "owner" ? "server owner only" : "<@&" + moderators + ">"}. ${reports ? "Logs <#" + reports + ">" : "Private reports via /reports"}.`,
     );
   }
   if (cmd === "audit") {
@@ -286,7 +295,7 @@ export async function handle(e, i) {
     );
     const { results } = await sql(
       e,
-      "SELECT * FROM audit WHERE g=? AND id<CAST(? AS INTEGER) ORDER BY id DESC LIMIT 10",
+      "SELECT *,EXISTS(SELECT 1 FROM delivered WHERE audit_id=audit.id) AS completed FROM audit WHERE g=? AND id<CAST(? AS INTEGER) ORDER BY id DESC LIMIT 10",
       g,
       cursor,
     ).all();
@@ -296,7 +305,7 @@ export async function handle(e, i) {
             results
               .map(
                 (a) =>
-                  `Audit #${a.id} · <t:${a.ts}:R> · <@${a.mod}> · #${a.n} · ${a.reason}`,
+                  `Audit #${a.id} · <t:${a.ts}:R> · <@${a.mod}> · #${a.n} · ${a.reason} · ${a.completed ? "Revealed" : "Requested"}`,
               )
               .join("\n")
         : "No logged checks in this range.",
@@ -329,10 +338,18 @@ export async function handle(e, i) {
     const msg = await send(e, cfg.feed, {
       embeds: [
         {
-          title: "Confession #" + n,
           description: body,
-          color: 0x8764ce,
-          footer: { text: `Anonymous  •  /report number:${n}  •  /privacy` },
+          color: 0x9899ce,
+          footer: { text: `Confession #${n}` },
+        },
+      ],
+      components: [
+        {
+          type: 1,
+          components: [
+            { type: 2, style: 1, label: "Confess", custom_id: "compose" },
+            { type: 2, style: 2, label: "Report", custom_id: "report:" + n },
+          ],
         },
       ],
     });
@@ -406,6 +423,10 @@ export async function handle(e, i) {
     );
   }
   let { number: n, reason } = options;
+  if (reportForm) {
+    n = Number(d.custom_id.split(":")[1]);
+    reason = d.components[0]?.component?.values?.[0];
+  }
   if (cmd === "confirm") {
     const ticket = await one(
       e,
@@ -427,28 +448,40 @@ export async function handle(e, i) {
   );
   check(post, "Confession unavailable.");
   const { feed, msg } = post;
+  async function log(content) {
+    if (!cfg.inbox) return true;
+    try {
+      await channel(e, g, cfg.inbox, cfg.role);
+      await send(e, cfg.inbox, { content, flags: 4 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   if (cmd === "report") {
+    if (reportForm)
+      check(
+        msg === d.custom_id.split(":")[2] && feed === i.channel_id,
+        "Post unavailable.",
+      );
     check(reasons.includes(reason));
     await cooldown(e, g, u, "report");
-    if (!cfg.inbox) {
-      await sql(
-        e,
-        "INSERT INTO reports(g,n,reason,expires) VALUES(?,?,?,unixepoch()+2592000)",
-        g,
-        n,
-        reason,
-      ).run();
-      return privateData("Report delivered privately without your name.");
-    }
-    await channel(e, g, cfg.inbox, cfg.role);
-    await send(e, cfg.inbox, {
-      content: `Reported confession #${n} · ${reason}\nhttps://discord.com/channels/${g}/${feed}/${msg}`,
-    });
-    return privateData("Report delivered without your name.");
+    await sql(
+      e,
+      "INSERT INTO reports(g,n,reason,expires) VALUES(?,?,?,unixepoch()+2592000)",
+      g,
+      n,
+      reason,
+    ).run();
+    await log(
+      `Reported #${n} · ${reason}\nhttps://discord.com/channels/${g}/${feed}/${msg}`,
+    );
+    return privateData("Report delivered privately.");
   }
   await authorize();
   if (cmd === "redact") {
     await sql(e, "UPDATE posts SET secret=NULL WHERE g=? AND n=?", g, n).run();
+    await log(`<@${u}> requested redaction of #${n} · Identity erased`);
     try {
       await api(e, messages(feed) + "/" + msg, "DELETE");
     } catch (err) {
@@ -504,6 +537,10 @@ export async function handle(e, i) {
   );
   check(audit);
   const content = `<@${u}> checked confession #${n} · ${reason} · Audit #${audit.id}`;
+  const logged = await log(
+    `<@${u}> requested an ID check on #${n} · ${reason} · Audit #${audit.id}`,
+  );
+  check(logged, "Check private log permissions before revealing.");
   const notice = await send(e, feed, {
     content,
     allowed_mentions: { users: [u] },
@@ -535,6 +572,14 @@ export async function handle(e, i) {
     ...privateData(
       `Confession #${n} was submitted by <@${author}> (${author}). Keep this private.`,
     ),
+    onDelivered: async () => {
+      await Promise.allSettled([
+        sql(e, "INSERT INTO delivered(audit_id) VALUES(?)", audit.id).run(),
+        log(
+          `<@${u}> revealed confession #${n} · ${reason} · Audit #${audit.id}`,
+        ),
+      ]);
+    },
     dm: {
       author,
       content: `<@${u}> checked your confession #${n} in server ${g}. Reason: ${reason}.`,
@@ -555,7 +600,7 @@ async function finish(e, i) {
         : "Action failed. Check channel permissions and the feed before retrying.",
     );
   }
-  const { dm, ...reply } = answer;
+  const { dm, onDelivered, ...reply } = answer;
   // A deferred interaction can only be edited once Discord has accepted the acknowledgement.
   for (let attempt = 0; ; attempt++) {
     try {
@@ -566,6 +611,7 @@ async function finish(e, i) {
       await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
     }
   }
+  if (onDelivered) await onDelivered();
   if (dm) {
     try {
       const inbox = await api(e, "/users/@me/channels", "POST", {
@@ -612,12 +658,42 @@ export default {
       return reply("Use Bloom in a server.");
     if (!e.DISCORD_TOKEN || !/^[a-f0-9]{64}$/i.test(e.IDENTITY_KEY || ""))
       return reply("Bloom needs configuration.");
-    if (i.type === 2 && i.data.name === "confess") {
+    const button = i.type === 3 && i.message?.author?.id === e.APPLICATION_ID;
+    if (button && /^report:[0-9]+$/.test(i.data.custom_id)) {
+      const n = i.data.custom_id.split(":")[1];
+      return Response.json({
+        type: 9,
+        data: {
+          title: "Report #" + n,
+          custom_id: "flag:" + n + ":" + i.message.id,
+          components: [
+            {
+              type: 18,
+              label: "Reason",
+              component: {
+                type: 3,
+                custom_id: "reason",
+                required: true,
+                min_values: 1,
+                max_values: 1,
+                options: reasons.map((value) => ({ label: value, value })),
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (
+      (i.type === 2 && i.data.name === "confess") ||
+      (button && i.data.custom_id === "compose")
+    ) {
       const cfg = await one(
         e,
         "SELECT feed FROM settings WHERE g=?",
         i.guild_id,
       );
+      if (button && cfg?.feed !== i.channel_id)
+        return reply("The feed changed. Use /confess.");
       return cfg
         ? Response.json({
             type: 9,

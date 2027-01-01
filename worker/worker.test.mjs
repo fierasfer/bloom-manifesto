@@ -18,6 +18,7 @@ const env = {
   GUILD_ID: "guild",
   INTERACTIONS_URL: "https://bloom.test/interactions",
 };
+const logs = [];
 let reply,
   notice,
   posted,
@@ -76,6 +77,7 @@ async function discord(req) {
       })),
     });
   if (path === "/channels/inbox/messages") {
+    logs.push(body.content);
     report = body;
     return Response.json({});
   }
@@ -210,7 +212,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
         (
           await run("setup", {
             feed: "feed",
-            reports: "inbox",
+            logs: "inbox",
             moderators: "mods",
           })
         ).content,
@@ -235,6 +237,40 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       assert.ok(!JSON.stringify(posted).includes("author"));
       const row = await db.prepare("select * from posts").first();
       assert.ok(row.secret && !row.secret.includes("author"));
+    },
+  );
+  await t.test(
+    "compact post buttons open private confession and report forms",
+    async () => {
+      const buttons = posted.components[0].components;
+      assert.deepEqual(
+        buttons.map((b) => b.label),
+        ["Confess", "Report"],
+      );
+      assert.equal(posted.embeds[0].footer.text, "Confession #1");
+      const click = (b) =>
+        run("", {}, "reader", {
+          type: 3,
+          message: { author: { id: "bot" }, id: "original" },
+          channel_id: "feed",
+          data: b,
+        });
+      assert.equal((await click(buttons[0])).custom_id, "confess:feed");
+      const prompt = await click(buttons[1]);
+      assert.equal(prompt.title, "Report #1");
+      const submit = (id) =>
+        run("", {}, "reader", {
+          type: 5,
+          channel_id: "feed",
+          data: {
+            custom_id: id,
+            components: [{ component: { values: ["Harassment"] } }],
+          },
+        });
+      assert.match((await submit("flag:1:wrong")).content, /unavailable/);
+      assert.match((await submit(prompt.custom_id)).content, /delivered/);
+      assert.match(report.content, /Reported #1/);
+      assert.ok(!report.content.includes("reader"));
     },
   );
   await t.test("anonymous reporting, privacy and role gate", async () => {
@@ -269,7 +305,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     assert.match((await run("reveal", opts, "mod")).content, /owner required/);
     const ticket = await confirm("owner");
     assert.match((await run("", {}, "owner", ticket)).content, /author/);
-    await run("setup", { feed: "feed", moderators: "mods" });
+    await run("setup", { feed: "feed", moderators: "mods", logs: "inbox" });
     dm = null;
   });
   await t.test(
@@ -294,17 +330,31 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     async () => {
       const request = await confirm("second");
       const response = await run("", {}, "second", request);
+      assert.ok(logs.some((x) => x.includes("requested an ID check")));
+      assert.ok(!report.content.includes("author"));
       assert.match(notice.content, /second.*checked confession #1/);
       assert.ok(!notice.content.includes("author"));
       assert.match(response.content, /author/);
       for (let j = 0; !dm && j < 60; j++) await wait(10);
       assert.ok(dm);
+      assert.ok(
+        logs.some(
+          (x) => x.includes("second") && x.includes("revealed confession #1"),
+        ),
+      );
+      assert.ok(
+        !logs.some(
+          (x) => x.includes("author") || x.includes("<@mod> revealed"),
+        ),
+      );
+      assert.match((await run("audit")).content, /Revealed/);
       assert.match((await run("audit")).content, /second/);
       assert.match((await run("redact", { number: 1 })).content, /Removed/);
       assert.equal(
         (await db.prepare("select secret from posts").first()).secret,
         null,
       );
+      assert.match(report.content, /redaction/);
       await assert.rejects(db.prepare("delete from audit").run());
       await cron();
     },
