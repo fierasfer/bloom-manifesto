@@ -249,9 +249,9 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       );
       assert.equal(
         posted.components[0].components[0].content,
-        "### Confession #1",
+        "# Confession #1",
       );
-      assert.equal(posted.components[0].components[2].content, "## Test text");
+      assert.equal(posted.components[0].components[2].content, "Test text");
       const click = (b) =>
         run("", {}, "reader", {
           type: 3,

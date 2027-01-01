@@ -352,8 +352,6 @@ async function settings(e, g) {
   return cfg;
 }
 export function confessionCard(n, body) {
-  const content =
-    body.length <= 160 && !body.includes("\n") ? "## " + body : body;
   return {
     flags: 32768,
     components: [
@@ -361,9 +359,9 @@ export function confessionCard(n, body) {
         type: 17,
         accent_color: 0x9899ce,
         components: [
-          { type: 10, content: "### Confession #" + n },
+          { type: 10, content: "# Confession #" + n },
           { type: 14, divider: true, spacing: 1 },
-          { type: 10, content },
+          { type: 10, content: body },
           { type: 14, divider: false, spacing: 2 },
           {
             type: 1,
