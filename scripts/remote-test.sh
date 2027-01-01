@@ -28,7 +28,7 @@ fi
 IDENTITY_KEY=$(cat "$keyfile")
 [[ "$IDENTITY_KEY" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid test key.'; exit 1; }
 export IDENTITY_KEY
-read -rsp 'Bloom bot token (input hidden): ' DISCORD_TOKEN
+read -rsp 'Better Confessions bot token (input hidden): ' DISCORD_TOKEN
 echo
 [[ -n "$DISCORD_TOKEN" ]] || { echo 'Token required.'; exit 1; }
 export DISCORD_TOKEN

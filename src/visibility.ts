@@ -20,7 +20,7 @@ export function checkOverrides(
           o.id === botRole ||
           o.id === inboxRole ||
           !o.allow.has(P.ViewChannel, false),
-        "Only the moderator role and Bloom may have explicit View Channel grants in the reports inbox.",
+        "Only the moderator role and Better Confessions may have explicit View Channel grants in the reports inbox.",
       );
     } else {
       requireThat(

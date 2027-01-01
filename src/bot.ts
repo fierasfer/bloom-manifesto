@@ -279,7 +279,7 @@ bot.on(Events.InteractionCreate, (i) => {
   void run(i).catch(fail);
 });
 bot.on(Events.Error, fail);
-bot.once(Events.ClientReady, () => console.log("Bloom online"));
+bot.once(Events.ClientReady, () => console.log("Better Confessions online"));
 await service.clean();
 setInterval(() => {
   for (const [id, r] of pending) if (Date.now() >= r.until) pending.delete(id);

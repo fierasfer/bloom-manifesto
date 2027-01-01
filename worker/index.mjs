@@ -11,7 +11,7 @@ const reasons = commands
   .options.find((x) => x.name === "reason")
   .choices.map((x) => x.value);
 const privacy =
-  "Posts are public. Bloom encrypts your ID for 30 days or until redaction. A moderator must announce a check in the original feed before receiving your ID. /audit lists attempts. Operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
+  "Posts are public. The bot encrypts your ID for 30 days or until redaction. A moderator must announce a check in the original feed before receiving your ID. /audit lists attempts. Operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
 class Notice extends Error {}
 function check(ok, msg = "Access denied.") {
   if (!ok) throw new Notice(msg);
@@ -59,7 +59,7 @@ export async function maintain(e) {
   ).run();
   const base =
     "/applications/" + app.id + "/guilds/" + e.GUILD_ID + "/commands";
-  // Only replace the test server set when dedicated to Bloom. Do not bulk-delete unrelated commands.
+  // Only replace the test server set when dedicated to Better Confessions. Do not bulk-delete unrelated commands.
   const current = await api(e, base);
   const names = new Set(commands.map((c) => c.name));
   check(
@@ -198,7 +198,7 @@ export function validate(ch, g, roles, me, inboxRole) {
   }
   check(
     (perms(me.roles, me.user.id) & BOT) === BOT,
-    "Check Bloom’s view, history, send and embed permissions.",
+    "Check the bot’s view, history, send and embed permissions.",
   );
   if (!inboxRole) {
     check(
@@ -224,7 +224,7 @@ export function validate(ch, g, roles, me, inboxRole) {
     check(
       !(perms([]) & V) &&
         !over.some((o) => !allowed.includes(o.id) && BigInt(o.allow) & V),
-      "Make reports private to Bloom and the moderator role.",
+      "Make reports private to Better Confessions and the moderator role.",
     );
   }
 }
@@ -632,14 +632,14 @@ export default {
           ? err.message
           : (err.code ?? "Check bindings and permissions"),
       );
-      throw new Error("Bloom maintenance failed");
+      throw new Error("Better Confessions maintenance failed");
     }
   },
   async fetch(req, e, ctx) {
     const path = new URL(req.url).pathname;
     if (path === "/" && req.method === "GET")
       return new Response(
-        "Bloom · Discord interactions service\nUse /privacy in Discord for details.",
+        "Bloom's Better Confessions · Discord interactions service\nUse /privacy in Discord for details.",
         { headers: { "content-type": "text/plain;charset=utf-8" } },
       );
     if (path !== "/interactions" || req.method !== "POST")
@@ -655,9 +655,9 @@ export default {
     const reply = (s) =>
       Response.json({ type: 4, data: { ...privateData(s), flags: 64 } });
     if (!i.guild_id || !i.member || !i.id || ![2, 3, 5].includes(i.type))
-      return reply("Use Bloom in a server.");
+      return reply("Use Better Confessions in a server.");
     if (!e.DISCORD_TOKEN || !/^[a-f0-9]{64}$/i.test(e.IDENTITY_KEY || ""))
-      return reply("Bloom needs configuration.");
+      return reply("The bot needs configuration.");
     const button = i.type === 3 && i.message?.author?.id === e.APPLICATION_ID;
     if (button && /^report:[0-9]+$/.test(i.data.custom_id)) {
       const n = i.data.custom_id.split(":")[1];
