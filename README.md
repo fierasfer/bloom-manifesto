@@ -8,7 +8,34 @@ A Discord confession bot for multiple servers. Members submit text privately wit
 
 The moderator chooses a public reason and confirms within 60 seconds. Bloom records the attempt, waits for Discord to acknowledge the notice, verifies the role and channel again, fetches the notice directly from Discord to confirm its contents and author, then decrypts and replies privately. It also tries to DM the author. A failed notice blocks the reveal. A notice can still appear if a later step fails. Changing the feed only affects new posts.
 
-## Run it
+## Cloudflare deployment
+
+Bloom runs at https://bloombot.notagai.com/interactions using the Worker in [worker/index.mjs](worker/index.mjs). Use only one Discord interaction transport at a time. This Worker and the optional Gateway implementation below have separate databases. A Worker handles signed HTTP requests without a persistent presence connection, so use /privacy to test reception.
+
+The deployed Worker needs these bindings in Cloudflare **Settings → Variables and Secrets**.
+
+| Binding | Purpose |
+| --- | --- |
+| DISCORD_TOKEN | Secret. Enter the bot token directly in Cloudflare. |
+| IDENTITY_KEY | Secret. A stable random 32-byte key encoded as 64 hex digits. Never replace it during normal deployments. |
+| APPLICATION_ID | Discord application ID |
+| GUILD_ID | Discord test server ID for command registration |
+| INTERACTIONS_URL | HTTPS URL ending in /interactions |
+| DB | D1 binding configured separately under Bindings |
+
+The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers seven guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
+
+The Worker verifies signatures and timestamps and rejects duplicate action IDs. Confirmation tickets are single-use and valid for 60 seconds. D1 stores encrypted authors with a 30-day access cutoff and scheduled cleanup. Ordinary SQL updates and deletes of audit entries are blocked by triggers. Account administrators with database and deployment control remain trusted. Do not log request bodies or webhook URLs.
+
+### Worker development
+
+Use Node 24. Run `npm ci --prefix worker` and `npm test --prefix worker` to exercise a local Worker with D1 and simulated Discord. Run `npm ci` and `node worker/generate.mjs` from the root after changing the Discord command definitions. Increment the registration version in maintain() to re-register changed commands. An update on GitHub does not automatically deploy the Worker.
+
+For a new environment, bind an empty D1 database as DB and apply worker/schema.sql once. Deploy worker/index.mjs with forms.mjs as its sibling module, a compatibility date of 2025-12-01 or newer, and the cron schedule `*/2 * * * *`. Configure the bindings above and a dedicated custom domain. Verify that unsigned POST requests to /interactions return 401. Never commit tokens or private configuration.
+
+## Optional local Gateway mode
+
+The instructions below apply only to the Node.js Gateway build. Leave the Discord Interactions Endpoint URL blank for this mode.
 
 Use Node.js 24 or newer and a dedicated [Discord application](https://discord.com/developers/applications). Registration replaces this application's commands in the selected scope.
 

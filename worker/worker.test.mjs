@@ -1,0 +1,285 @@
+import { Miniflare } from "miniflare";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, randomBytes } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+const root = fileURLToPath(new URL(".", import.meta.url));
+const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+const verify_key = publicKey
+  .export({ type: "spki", format: "der" })
+  .subarray(-32)
+  .toString("hex");
+const env = {
+  DISCORD_TOKEN: "mock",
+  IDENTITY_KEY: randomBytes(32).toString("hex"),
+  APPLICATION_ID: "bot",
+  GUILD_ID: "guild",
+  INTERACTIONS_URL: "https://bloom.test/interactions",
+};
+let reply,
+  notice,
+  posted,
+  missing = false,
+  hidden = false,
+  commands = [],
+  seq = 0,
+  report,
+  dm;
+async function discord(req) {
+  const path = new URL(req.url).pathname.slice("/api/v10".length);
+  const body = req.method === "DELETE" ? {} : req.body ? await req.json() : {};
+  if (path.startsWith("/webhooks/")) {
+    reply = body;
+    return Response.json({});
+  }
+  if (path === "/applications/@me" && req.method === "PATCH")
+    return Response.json(body);
+  if (path === "/applications/@me")
+    return Response.json({ id: "bot", verify_key });
+  if (path.endsWith("/commands")) {
+    if (req.method === "PUT") commands = body;
+    return Response.json(commands);
+  }
+  if (path.endsWith("/roles"))
+    return Response.json([
+      { id: "guild", permissions: "84992" },
+      { id: "mods", permissions: "0" },
+    ]);
+  if (path.startsWith("/guilds/guild/members/")) {
+    let id = path.split("/").pop();
+    return Response.json({ user: { id }, roles: id === "bot" ? [] : ["mods"] });
+  }
+  if (path === "/users/@me/channels") return Response.json({ id: "dm" });
+  if (path === "/channels/dm/messages") {
+    dm = body;
+    return Response.json({});
+  }
+  if (path === "/channels/feed")
+    return Response.json({
+      type: 0,
+      guild_id: "guild",
+      permission_overwrites: hidden
+        ? [{ id: "member", deny: "1024", allow: "0" }]
+        : [],
+    });
+  if (path === "/channels/inbox")
+    return Response.json({
+      type: 0,
+      guild_id: "guild",
+      permission_overwrites: ["guild", "bot", "mods"].map((id) => ({
+        id,
+        deny: id === "guild" ? "1024" : "0",
+        allow: id === "guild" ? "0" : "1024",
+      })),
+    });
+  if (path === "/channels/inbox/messages") {
+    report = body;
+    return Response.json({});
+  }
+  if (path === "/channels/feed/messages") {
+    if (body.embeds) posted = body;
+    else
+      notice = {
+        author: { id: "bot" },
+        id: "notice",
+        channel_id: "feed",
+        content: body.content,
+      };
+    return Response.json(body.embeds ? { id: "original" } : notice);
+  }
+  if (path.endsWith("/messages/notice") && !missing)
+    return Response.json(notice);
+  if (req.method === "DELETE") return new Response(null, { status: 204 });
+  return Response.json({ code: 10008 }, { status: 404 });
+}
+test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
+  const mf = new Miniflare({
+    workers: [
+      {
+        name: "bloom",
+        modulesRoot: root,
+        modules: [
+          {
+            type: "ESModule",
+            path: root + "test-entry.mjs",
+            contents:
+              "import w from './index.mjs'; export default {fetch:(r,e,c)=>new URL(r.url).pathname==='/cron'?w.scheduled(null,e).then(()=>new Response('ok')):w.fetch(r,e,c)}",
+          },
+          ...["index.mjs", "forms.mjs"].map((name) => ({
+            type: "ESModule",
+            path: root + name,
+          })),
+        ],
+        compatibilityDate: "2025-12-01",
+        bindings: env,
+        d1Databases: ["DB"],
+        outboundService: discord,
+      },
+    ],
+  });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  await db.exec(readFileSync(root + "schema.sql", "utf8").trim());
+  const base = "https://bloom.test";
+  const cron = async () =>
+    assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
+  await cron();
+  assert.equal(commands.length, 7);
+  async function signed(payload, age = 0) {
+    const timestamp = String(Math.floor(Date.now() / 1000) - age);
+    const body = JSON.stringify(payload);
+    return mf.dispatchFetch(base + "/interactions", {
+      method: "POST",
+      body,
+      headers: {
+        "x-signature-timestamp": timestamp,
+        "x-signature-ed25519": sign(
+          null,
+          Buffer.from(timestamp + body),
+          privateKey,
+        ).toString("hex"),
+      },
+    });
+  }
+  async function run(
+    name,
+    options = {},
+    user = "mod",
+    custom = {},
+    id = String(++seq),
+  ) {
+    const i = {
+      id,
+      type: 2,
+      token: "dummy",
+      application_id: "bot",
+      guild_id: "guild",
+      member: {
+        user: { id: user },
+        permissions: "32",
+        roles: user === "author" ? [] : ["mods"],
+      },
+      data: {
+        name,
+        options: Object.entries(options).map(([name, value]) => ({
+          name,
+          value,
+        })),
+      },
+      ...custom,
+    };
+    reply = null;
+    const result = await (await signed(i)).json();
+    if (result.type !== 5) return result.data;
+    assert.equal(result.data.flags, 64);
+    for (let j = 0; !reply && j < 150; j++) await wait(10);
+    assert.ok(reply, "missing private reply");
+    return reply;
+  }
+  const opts = { number: 1, reason: "Harassment" };
+  const confirm = async (user = "mod") => {
+    const prompt = await run("reveal", opts, user);
+    return {
+      type: 3,
+      data: { custom_id: prompt.components[0].components[0].custom_id },
+    };
+  };
+  await t.test(
+    "bad signature and expired requests rejected, valid ping accepted",
+    async () => {
+      assert.equal(
+        (
+          await mf.dispatchFetch(base + "/interactions", {
+            method: "POST",
+            body: "{}",
+          })
+        ).status,
+        401,
+      );
+      assert.equal((await signed({ type: 1 }, 600)).status, 401);
+      assert.deepEqual(await (await signed({ type: 1 })).json(), { type: 1 });
+    },
+  );
+  await t.test(
+    "setup, modal submission, replay protection, encrypted author",
+    async () => {
+      assert.match(
+        (
+          await run("setup", {
+            feed: "feed",
+            reports: "inbox",
+            moderators: "mods",
+          })
+        ).content,
+        /Feed/,
+      );
+      const modal = await run("confess", {}, "author");
+      const submit = {
+        type: 5,
+        data: {
+          custom_id: modal.custom_id,
+          components: [{ type: 18, component: { value: "Test text" } }],
+        },
+      };
+      assert.match(
+        (await run("", {}, "author", submit, "submit")).content,
+        /Posted/,
+      );
+      assert.match(
+        (await run("", {}, "author", submit, "submit")).content,
+        /Already/,
+      );
+      assert.ok(!JSON.stringify(posted).includes("author"));
+      const row = await db.prepare("select * from posts").first();
+      assert.ok(row.secret && !row.secret.includes("author"));
+    },
+  );
+  await t.test("anonymous reporting, privacy and role gate", async () => {
+    assert.match((await run("report", opts, "author")).content, /delivered/);
+    assert.ok(!JSON.stringify(report).includes("author"));
+    assert.match((await run("privacy")).content, /30 days/);
+    assert.match(
+      (await run("reveal", opts, "author")).content,
+      /role required/,
+    );
+  });
+  await t.test(
+    "confirmation binding, deleted notice and hidden channel deny access",
+    async () => {
+      const request = await confirm();
+      assert.match((await run("", {}, "other", request)).content, /expired/);
+      missing = true;
+      assert.match((await run("", {}, "mod", request)).content, /failed/);
+      missing = false;
+      assert.match((await run("", {}, "mod", request)).content, /expired/);
+      hidden = true;
+      assert.match(
+        (await run("", {}, "other", await confirm("other"))).content,
+        /visible/,
+      );
+      hidden = false;
+    },
+  );
+  await t.test(
+    "verified public notice, private identity, DM, audit and redaction",
+    async () => {
+      const request = await confirm("second");
+      const response = await run("", {}, "second", request);
+      assert.match(notice.content, /second.*checked confession #1/);
+      assert.ok(!notice.content.includes("author"));
+      assert.match(response.content, /author/);
+      for (let j = 0; !dm && j < 60; j++) await wait(10);
+      assert.ok(dm);
+      assert.match((await run("audit")).content, /second/);
+      assert.match((await run("redact", { number: 1 })).content, /Removed/);
+      assert.equal(
+        (await db.prepare("select secret from posts").first()).secret,
+        null,
+      );
+      await assert.rejects(db.prepare("delete from audit").run());
+      await cron();
+    },
+  );
+});
