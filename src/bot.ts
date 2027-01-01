@@ -38,7 +38,7 @@ async function channel(g: Guild, id: string, inboxRole?: string) {
   const ch = await g.channels.fetch(id, { force: true });
   requireThat(
     ch?.type === ChannelType.GuildText,
-    "The configured channel is missing.",
+    "Select an existing server text channel in /setup.",
   );
   const feed = !inboxRole;
   checkOverrides(
@@ -52,7 +52,7 @@ async function channel(g: Guild, id: string, inboxRole?: string) {
   const me = ch.permissionsFor(g.members.me!);
   requireThat(
     me.has([P.ViewChannel, P.SendMessages, P.EmbedLinks, P.ReadMessageHistory]),
-    "Check the bot permissions in the configured channel.",
+    `In <#${id}>, grant the bot View Channel, Read Message History, Embed Links and Send Messages.`,
   );
   requireThat(
     feed
@@ -60,7 +60,7 @@ async function channel(g: Guild, id: string, inboxRole?: string) {
       : !everyone.has(P.ViewChannel),
     feed
       ? "The original feed must be visible with history to @everyone."
-      : "The report inbox must be private.",
+      : "Open the reports channel → Edit Channel → Permissions and deny View Channel for @everyone.",
   );
   if (inboxRole) {
     const role = await g.roles.fetch(inboxRole, { force: true });
@@ -69,7 +69,7 @@ async function channel(g: Guild, id: string, inboxRole?: string) {
         role.id !== g.id &&
         !role.managed &&
         ch.permissionsFor(role).has([P.ViewChannel, P.ReadMessageHistory]),
-      "Choose a moderator role with access to the private inbox.",
+      "Choose a custom role with View Channel and Read Message History in the reports channel.",
     );
   }
   return ch;
@@ -78,7 +78,7 @@ async function authorize(g: Guild, user: string, role: string) {
   const member = await g.members.fetch({ user, force: true });
   requireThat(
     role !== g.id && member.roles.cache.has(role),
-    "Only the configured moderator role can do that.",
+    `You need <@&${role}> to use this command.`,
   );
 }
 async function run(i: Interaction) {
@@ -126,7 +126,10 @@ async function run(i: Interaction) {
             content: noticeText,
             allowedMentions: { users: [user] },
           });
-          requireThat(receipt.channelId === id, "Audit channel mismatch.");
+          requireThat(
+            receipt.channelId === id,
+            "The notice was sent outside the original feed. No ID was shown.",
+          );
           return receipt.id;
         },
       );
@@ -152,7 +155,7 @@ async function run(i: Interaction) {
         body.length &&
           body.length <= 1800 &&
           !/(https?:|www\.|discord\.gg|<[@#]|@everyone|@here)/i.test(body),
-        "Use plain text without links or mentions.",
+        "Enter 1–1,800 characters without links, Discord invites or mentions.",
       );
       const feed = await channel(guild, cfg.channel);
       const n = await service.publish(
@@ -251,7 +254,10 @@ async function run(i: Interaction) {
       return await reply(`Removed #${n} and its stored identity.`);
     }
     if (i.commandName === "reveal") {
-      requireThat(post.live, "Identity unavailable.");
+      requireThat(
+        post.live,
+        "This ID expired after 30 days or was erased. It cannot be revealed.",
+      );
       const id = randomUUID();
       pending.set(id, { g, user, n, reason, until: Date.now() + 60000 });
       const button = new ButtonBuilder()

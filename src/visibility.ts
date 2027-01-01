@@ -20,12 +20,12 @@ export function checkOverrides(
           o.id === botRole ||
           o.id === inboxRole ||
           !o.allow.has(P.ViewChannel, false),
-        "Only the moderator role and Better Confessions may have explicit View Channel grants in the reports inbox.",
+        `In the reports channel, open Edit Channel → Permissions. Clear the View Channel grant for role or member ID ${o.id}.`,
       );
     } else {
       requireThat(
         !o.deny.any([P.ViewChannel, P.ReadMessageHistory], false),
-        "Remove role or member overrides hiding the feed or its history before continuing.",
+        `In feed permissions, clear the View Channel or Read Message History denial for role or member ID ${o.id}.`,
       );
     }
   }
@@ -47,6 +47,6 @@ export async function verifyNotice(
       notice.channelId === feed.id &&
       notice.author.id === bot &&
       notice.content === content,
-    "Notice could not be verified. Access denied.",
+    "The notice was removed or changed. No ID was shown. Run /reveal again.",
   );
 }

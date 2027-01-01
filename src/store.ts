@@ -76,7 +76,10 @@ export function store(db: DB, key: Buffer) {
       g,
       n,
     );
-    requireThat(row, "That confession is unavailable.");
+    requireThat(
+      row,
+      "Check the confession number. Deleted posts are unavailable.",
+    );
     return row;
   }
   async function limit(
@@ -93,7 +96,10 @@ on conflict(bucket) do update set until_at=excluded.until_at where bloom.limits.
       bucket,
       action === "publish" ? 60 : 30,
     );
-    requireThat(ok, "Please wait a minute before trying again.");
+    requireThat(
+      ok,
+      `Please wait ${action === "publish" ? 60 : 30} seconds between attempts.`,
+    );
   }
   return {
     config,
@@ -185,10 +191,16 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
         mod,
         reason,
       );
-      requireThat(audit, "Audit failed.");
+      requireThat(
+        audit,
+        "Could not write the audit entry. No identity was shown.",
+      );
       // No ciphertext lookup or decryption until Discord acknowledges the public post.
       const receipt = await announce(channel, audit.id);
-      requireThat(receipt, "Notification failed. Access denied.");
+      requireThat(
+        receipt,
+        "Access denied. Discord did not confirm the public notice. Check Send Messages in the original feed.",
+      );
       await authorize((await config(g)).role, channel, receipt);
       const row = await one<{ secret: string }>(
         "select secret from bloom.posts where g=$1 and n=$2 and secret is not null and expires>now() and msg is not null and exists (select 1 from bloom.settings where g=$1 and role=$3)",

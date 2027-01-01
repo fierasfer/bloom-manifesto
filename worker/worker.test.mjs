@@ -267,7 +267,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
             components: [{ component: { values: ["Harassment"] } }],
           },
         });
-      assert.match((await submit("flag:1:wrong")).content, /unavailable/);
+      assert.match((await submit("flag:1:wrong")).content, /no longer matches/);
       assert.match((await submit(prompt.custom_id)).content, /delivered/);
       assert.match(report.content, /Reported #1/);
       assert.ok(!report.content.includes("reader"));
@@ -359,4 +359,32 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       await cron();
     },
   );
+});
+
+import { validate } from "./index.mjs";
+test("logs errors distinguish public access, extra roles and member overrides", () => {
+  const roles = [
+    { id: "g", permissions: "84992" },
+    { id: "mods", permissions: "0" },
+  ];
+  const me = { roles: [], user: { id: "bot" } };
+  const run = (over) =>
+    validate(
+      { type: 0, id: "123", guild_id: "g", permission_overwrites: over },
+      "g",
+      roles,
+      me,
+      "mods",
+    );
+  assert.throws(
+    () => run([]),
+    /Logs <#123>.*\n.*Deny .*View Channel.*@everyone/,
+  );
+  const allow = (id, type = 0) => ({ id, type, allow: "1024", deny: "0" });
+  const closed = [{ id: "g", deny: "1024", allow: "0" }, allow("bot", 1)];
+  assert.throws(() => run(closed), /Allow .*View Channel.*<@&mods>/);
+  const valid = [...closed, allow("mods")];
+  run(valid);
+  assert.throws(() => run([...valid, allow("extra")]), /grant for <@&extra>/);
+  assert.throws(() => run([...valid, allow("user", 1)]), /grant for <@user>/);
 });

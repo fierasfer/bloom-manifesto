@@ -13,6 +13,41 @@ const reasons = commands
 const privacy =
   "Posts are public. The bot encrypts your ID for 30 days or until redaction. A moderator must announce a check in the original feed before receiving your ID. /audit lists attempts. Operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
 class Notice extends Error {}
+function explain(err) {
+  if (err instanceof Notice) return err.message;
+  const where = err.channel ? " in <#" + err.channel + ">" : "";
+  if (err.code === 10008)
+    return "Notice verification failed. Discord could not find the public message. No ID was shown. Run /reveal again.";
+  if (err.code === 10003)
+    return (
+      "Discord cannot find the channel" +
+      where +
+      ". Ask a manager to select an existing channel in /setup."
+    );
+  if (err.status === 403)
+    return (
+      "Discord blocked the bot" +
+      where +
+      ". Check View Channel, Read Message History, Send Messages and Embed Links under Edit Channel → Permissions."
+    );
+  if (err.status === 401)
+    return "Discord rejected the bot token. Ask the operator to update DISCORD_TOKEN in Cloudflare.";
+  if (err.status === 429)
+    return "Discord is rate limiting requests. Wait a minute, then retry.";
+  if (err.status)
+    return (
+      "Discord returned HTTP " +
+      err.status +
+      (err.code ? " (code " + err.code + ")" : "") +
+      where +
+      ". Check whether the action completed before retrying."
+    );
+  if (err.name === "OperationError")
+    return "The stored author ID could not be decrypted. Ask the operator to check the original encryption key.";
+  if (err.message?.includes("D1_ERROR"))
+    return "The database request failed. Check the feed before retrying to avoid duplicate posts.";
+  return "The bot could not finish this request. Check the feed and /audit before retrying. If it repeats, tell the operator which command failed.";
+}
 function check(ok, msg = "Access denied.") {
   if (!ok) throw new Notice(msg);
 }
@@ -31,6 +66,8 @@ async function api(e, path, method = "GET", data, webhook = false) {
   });
   if (!r.ok) {
     const err = new Error("Discord request failed");
+    err.status = r.status;
+    err.channel = path.match(/^\/channels\/(\d+)/)?.[1];
     err.code = (await r.json().catch(() => ({}))).code;
     throw err;
   }
@@ -50,7 +87,10 @@ export async function maintain(e) {
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
-  check(app.id === e.APPLICATION_ID && /^[a-f0-9]{64}$/i.test(app.verify_key));
+  check(
+    app.id === e.APPLICATION_ID && /^[a-f0-9]{64}$/i.test(app.verify_key),
+    "Verify that DISCORD_TOKEN belongs to APPLICATION_ID and the application has a public key.",
+  );
   await sql(
     e,
     "INSERT INTO app(app,public_key) VALUES(?,?) ON CONFLICT(app) DO UPDATE SET public_key=excluded.public_key",
@@ -71,16 +111,22 @@ export async function maintain(e) {
     url &&
       new URL(url).protocol === "https:" &&
       (!app.interactions_endpoint_url || app.interactions_endpoint_url === url),
-    "Check existing Discord endpoint.",
+    "Set INTERACTIONS_URL to an HTTPS URL and clear any conflicting endpoint in Discord General Information.",
   );
   if (app.interactions_endpoint_url !== url) {
     const updated = await api(e, "/applications/@me", "PATCH", {
       interactions_endpoint_url: url,
     });
-    check(updated.interactions_endpoint_url === url);
+    check(
+      updated.interactions_endpoint_url === url,
+      "Discord did not save INTERACTIONS_URL. Verify the endpoint in General Information.",
+    );
   }
   const result = await api(e, base, "PUT", commands);
-  check(result.length === commands.length);
+  check(
+    result.length === commands.length,
+    "Discord returned an incomplete command list. Review the server command registration.",
+  );
   await sql(e, "UPDATE app SET registered=? WHERE app=?", key, app.id).run();
 }
 async function verify(req, e, body) {
@@ -159,10 +205,23 @@ async function cooldown(e, g, user, action) {
       text([g, user, action].join(":")),
     ),
   );
-  check(
-    await reserve(e, k, action === "publish" ? 60 : 30),
-    "Please wait a minute before retrying.",
-  );
+  if (!(await reserve(e, k, action === "publish" ? 60 : 30))) {
+    const row = await one(
+      e,
+      "SELECT expires-unixepoch() AS seconds FROM transient WHERE k=?",
+      k,
+    );
+    throw new Notice(
+      "Please wait " +
+        Math.max(1, row?.seconds ?? 1) +
+        "s before " +
+        {
+          publish: "posting another confession.",
+          report: "sending another report.",
+          check: "checking another identity.",
+        }[action],
+    );
+  }
 }
 const V = 1024n,
   H = 65536n,
@@ -174,7 +233,10 @@ export function validate(ch, g, roles, me, inboxRole) {
   );
   const everyone = roles.find((r) => r.id === g),
     over = ch.permission_overwrites;
-  check(everyone && Array.isArray(over));
+  check(
+    everyone && Array.isArray(over),
+    "Could not read channel permissions. Ask a manager to check the bot’s channel access.",
+  );
   const filter = (bits, os) =>
     (bits & ~os.reduce((m, o) => m | BigInt(o.deny), 0n)) |
     os.reduce((m, o) => m | BigInt(o.allow), 0n);
@@ -196,37 +258,81 @@ export function validate(ch, g, roles, me, inboxRole) {
       over.filter((o) => o.id === uid),
     );
   }
-  check(
-    (perms(me.roles, me.user.id) & BOT) === BOT,
-    "Check the bot’s view, history, send and embed permissions.",
-  );
+  const channelName = (inboxRole ? "Logs" : "Feed") + " <#" + ch.id + ">";
+  const problems = [];
+  const names = (bits) =>
+    [
+      [V, "View Channel"],
+      [H, "Read Message History"],
+      [2048n, "Send Messages"],
+      [16384n, "Embed Links"],
+    ]
+      .filter(([bit]) => bits & bit)
+      .map(([, name]) => name)
+      .join(", ");
+  const target = (o) =>
+    o.type === 0 || roles.some((r) => r.id === o.id)
+      ? "<@&" + o.id + ">"
+      : "<@" + o.id + ">";
+  const missing = BOT & ~perms(me.roles, me.user.id);
+  if (missing)
+    problems.push("Better Confessions needs **" + names(missing) + "**.");
   if (!inboxRole) {
-    check(
-      (perms([]) & (V | H)) === (V | H) &&
-        !over.some((o) => o.id !== g && BigInt(o.deny) & (V | H)),
-      "The feed and its history must be visible to everyone.",
-    );
+    const need = (V | H) & ~perms([]);
+    if (need) problems.push("Allow **" + names(need) + "** for @everyone.");
+    for (const o of over) {
+      const denied = BigInt(o.deny) & (V | H);
+      if (o.id !== g && denied)
+        problems.push(
+          "Remove the **" + names(denied) + "** denial for " + target(o) + ".",
+        );
+    }
   } else {
+    if (perms([]) & V)
+      problems.push(
+        "Deny **View Channel** for @everyone. The logs channel is public.",
+      );
     const role = roles.find((r) => r.id === inboxRole);
-    check(
-      inboxRole === "owner" ||
-        (role &&
-          !role.managed &&
-          role.id !== g &&
-          (perms([role.id]) & (V | H)) === (V | H)),
-      "Choose a moderator role with access to reports.",
-    );
+    if (inboxRole !== "owner") {
+      if (!role || role.managed || role.id === g)
+        problems.push("Select a valid moderators role in /setup.");
+      else {
+        const need = (V | H) & ~perms([role.id]);
+        if (need)
+          problems.push(
+            "Allow **" + names(need) + "** for <@&" + role.id + ">.",
+          );
+      }
+    }
     const allowed = [
+      g,
       me.user.id,
       role?.id,
       ...roles.filter((r) => r.tags?.bot_id === me.user.id).map((r) => r.id),
     ];
-    check(
-      !(perms([]) & V) &&
-        !over.some((o) => !allowed.includes(o.id) && BigInt(o.allow) & V),
-      "Make reports private to Better Confessions and the moderator role.",
-    );
+    for (const o of over)
+      if (!allowed.includes(o.id) && BigInt(o.allow) & V)
+        problems.push(
+          "Remove the explicit **View Channel** grant for " +
+            target(o) +
+            "." +
+            (inboxRole === "owner"
+              ? " To allow a moderator role, select it in /setup."
+              : ""),
+        );
   }
+  if (problems.length)
+    throw new Notice(
+      channelName +
+        (inboxRole ? "" : " must be visible to all members") +
+        " — Edit Channel → Permissions\n• " +
+        problems.slice(0, 8).join("\n• ") +
+        (problems.length > 8
+          ? "\nFix these first, then retry for the remaining " +
+            (problems.length - 8) +
+            "."
+          : "\nSave changes and retry."),
+    );
 }
 async function channel(e, g, id, inboxRole) {
   const [ch, roles, me] = await Promise.all([
@@ -234,7 +340,7 @@ async function channel(e, g, id, inboxRole) {
     api(e, "/guilds/" + g + "/roles"),
     api(e, "/guilds/" + g + "/members/" + e.APPLICATION_ID),
   ]);
-  validate(ch, g, roles, me, inboxRole);
+  validate({ ...ch, id }, g, roles, me, inboxRole);
 }
 const messages = (id) => "/channels/" + id + "/messages";
 const send = (e, id, data) =>
@@ -263,7 +369,10 @@ export async function handle(e, i) {
         : d.name;
   if (cmd === "privacy") return privateData(privacy);
   if (cmd === "setup") {
-    check(BigInt(i.member.permissions) & 40n, "Manage Server required.");
+    check(
+      BigInt(i.member.permissions) & 40n,
+      "Only members with Manage Server can run /setup. Ask a server manager to configure the feed.",
+    );
     const { feed, logs: reports = null, moderators = "owner" } = options;
     check(feed !== reports, "Choose a separate private logs channel.");
     await channel(e, g, feed);
@@ -271,7 +380,7 @@ export async function handle(e, i) {
       const roles = await api(e, "/guilds/" + g + "/roles");
       check(
         roles.some((r) => r.id === moderators && !r.managed && r.id !== g),
-        "Choose a regular moderator role.",
+        "Select a custom moderator role instead of @everyone or a bot role. Leave moderators blank for owner-only access.",
       );
     }
     if (reports) await channel(e, g, reports, moderators);
@@ -291,7 +400,7 @@ export async function handle(e, i) {
     const cursor = options.before ?? "9223372036854775807";
     check(
       /^[1-9]\d{0,18}$/.test(cursor) && BigInt(cursor) <= 9223372036854775807n,
-      "Enter a positive audit ID.",
+      "For before, enter the number after Audit # without the # sign.",
     );
     const { results } = await sql(
       e,
@@ -318,11 +427,18 @@ export async function handle(e, i) {
       "Feed changed. Reopen /confess.",
     );
     const body = d.components[0]?.component?.value?.trim();
+    check(body, "Your confession is empty. Enter some text before submitting.");
     check(
-      body &&
-        body.length <= 1800 &&
-        !/(https?:|www\.|discord\.gg|<[@#]|@everyone|@here)/i.test(body),
-      "Use plain text without links or mentions.",
+      body.length <= 1800,
+      "Shorten your confession to 1,800 characters or fewer.",
+    );
+    check(
+      !/(https?:|www\.|discord\.gg)/i.test(body),
+      "Remove web links and Discord invites before submitting.",
+    );
+    check(
+      !/(<[@#]|@everyone|@here)/i.test(body),
+      "Remove user, role and channel mentions before submitting.",
     );
     await channel(e, g, cfg.feed);
     await cooldown(e, g, u, "publish");
@@ -332,7 +448,7 @@ export async function handle(e, i) {
       g,
       cfg.feed,
     );
-    check(row);
+    check(row, "The feed changed before posting. Open /confess again.");
     const n = row.seq;
     const secret = await crypt(e, `${g}:${n}:${cfg.feed}`, u);
     const msg = await send(e, cfg.feed, {
@@ -372,18 +488,26 @@ export async function handle(e, i) {
   async function authorize() {
     if (cfg.role === "owner") {
       const server = await api(e, "/guilds/" + g);
-      check(server.owner_id === u, "Server owner required.");
+      check(
+        server.owner_id === u,
+        "Server owner required. No moderator role is configured. A manager can select one with /setup.",
+      );
     } else {
       check(
         cfg.role !== g && i.member.roles.includes(cfg.role),
-        "Moderator role required.",
+        "Moderator role required. You need <@&" +
+          cfg.role +
+          "> to use this command.",
       );
       const member = await api(e, "/guilds/" + g + "/members/" + u);
-      check(member.roles.includes(cfg.role), "Moderator access changed.");
+      check(
+        member.roles.includes(cfg.role),
+        "Your moderator access changed during this request. Check your role and restart the command.",
+      );
     }
     check(
       (await settings(e, g)).role === cfg.role,
-      "Moderator access changed.",
+      "Your moderator access changed during this request. Check your role and restart the command.",
     );
   }
   if (cmd === "reports") {
@@ -391,7 +515,7 @@ export async function handle(e, i) {
     const before = options.before ?? "9223372036854775807";
     check(
       /^[1-9]\d{0,18}$/.test(before) && BigInt(before) <= 9223372036854775807n,
-      "Invalid report ID.",
+      "For before, enter the number after Report # without the # sign.",
     );
     const { results } = await sql(
       e,
@@ -433,28 +557,46 @@ export async function handle(e, i) {
       "DELETE FROM transient WHERE k=? AND expires>unixepoch() RETURNING v",
       "confirm:" + g + ":" + u + ":" + d.custom_id,
     );
-    check(ticket, "Confirmation expired or already used.");
+    check(
+      ticket,
+      "Confirmation expired, already used or belongs to another moderator. Run /reveal and confirm within 60 seconds.",
+    );
     const pending = JSON.parse(ticket.v);
-    check(pending.role === cfg.role);
+    check(
+      pending.role === cfg.role,
+      "The moderator role changed. Start a new /reveal request.",
+    );
     n = pending.n;
     reason = pending.reason;
   }
-  check(Number.isSafeInteger(n) && n > 0);
+  check(
+    Number.isSafeInteger(n) && n > 0,
+    "Enter the confession number without #.",
+  );
   const post = await one(
     e,
     "SELECT feed,msg,secret IS NOT NULL AND expires>unixepoch() AS live FROM posts WHERE g=? AND n=? AND msg IS NOT NULL",
     g,
     n,
   );
-  check(post, "Confession unavailable.");
+  check(
+    post,
+    "No active confession #" +
+      n +
+      " in this server. Check the number or whether the post was redacted.",
+  );
   const { feed, msg } = post;
-  async function log(content) {
+  async function log(content, required = false) {
     if (!cfg.inbox) return true;
     try {
       await channel(e, g, cfg.inbox, cfg.role);
       await send(e, cfg.inbox, { content, flags: 4 });
       return true;
-    } catch {
+    } catch (err) {
+      if (required)
+        throw new Notice(
+          "Reveal stopped before disclosing the ID. " + explain(err),
+        );
       return false;
     }
   }
@@ -462,9 +604,9 @@ export async function handle(e, i) {
     if (reportForm)
       check(
         msg === d.custom_id.split(":")[2] && feed === i.channel_id,
-        "Post unavailable.",
+        "This button no longer matches the original post. Use /report with its confession number.",
       );
-    check(reasons.includes(reason));
+    check(reasons.includes(reason), "Choose a report reason from the menu.");
     await cooldown(e, g, u, "report");
     await sql(
       e,
@@ -487,16 +629,17 @@ export async function handle(e, i) {
     } catch (err) {
       if (![10003, 10008].includes(err.code))
         return privateData(
-          "Identity erased. Retry /redact when channel access is restored.",
+          "The ID was erased, but Discord could not delete the post. Restore the bot’s channel access and retry /redact.",
         );
     }
     await sql(e, "UPDATE posts SET msg=NULL WHERE g=? AND n=?", g, n).run();
     return privateData("Removed the post and its stored identity.");
   }
   check(
-    post.live && reasons.includes(reason),
-    "Identity unavailable or invalid reason.",
+    post.live,
+    "This ID expired after 30 days or was erased. It cannot be revealed.",
   );
+  check(reasons.includes(reason), "Choose a reason from the /reveal menu.");
   if (cmd === "reveal") {
     const id = crypto.randomUUID();
     await reserve(
@@ -524,7 +667,10 @@ export async function handle(e, i) {
       ],
     };
   }
-  check(cmd === "confirm");
+  check(
+    cmd === "confirm",
+    "This control is no longer active. Run /reveal again.",
+  );
   await channel(e, g, feed);
   await cooldown(e, g, u, "check");
   const audit = await one(
@@ -535,17 +681,20 @@ export async function handle(e, i) {
     u,
     reason,
   );
-  check(audit);
+  check(audit, "Could not record this check in /audit. No identity was shown.");
   const content = `<@${u}> checked confession #${n} · ${reason} · Audit #${audit.id}`;
-  const logged = await log(
+  await log(
     `<@${u}> requested an ID check on #${n} · ${reason} · Audit #${audit.id}`,
+    true,
   );
-  check(logged, "Check private log permissions before revealing.");
   const notice = await send(e, feed, {
     content,
     allowed_mentions: { users: [u] },
   });
-  check(notice.id && notice.channel_id === feed);
+  check(
+    notice.id && notice.channel_id === feed,
+    "Discord did not confirm the notice in the original feed. No identity was shown.",
+  );
   await authorize();
   await channel(e, g, feed);
   const verified = await api(e, messages(feed) + "/" + notice.id);
@@ -554,7 +703,7 @@ export async function handle(e, i) {
       verified.author.id === e.APPLICATION_ID &&
       verified.channel_id === feed &&
       verified.content === content,
-    "Notice verification failed. Access denied.",
+    "Notice verification failed. The public message changed or was removed. No identity was shown.",
   );
   const row = await one(
     e,
@@ -566,7 +715,10 @@ export async function handle(e, i) {
     g,
     cfg.role,
   );
-  check(row, "Identity no longer available.");
+  check(
+    row,
+    "The identity expired, was redacted or permissions changed during the check. No ID was shown.",
+  );
   const author = await crypt(e, `${g}:${n}:${feed}`, row.secret, true);
   return {
     ...privateData(
@@ -594,11 +746,7 @@ async function finish(e, i) {
   try {
     answer = await handle(e, i);
   } catch (err) {
-    answer = privateData(
-      err instanceof Notice
-        ? err.message
-        : "Action failed. Check channel permissions and the feed before retrying.",
-    );
+    answer = privateData(explain(err));
   }
   const { dm, onDelivered, ...reply } = answer;
   // A deferred interaction can only be edited once Discord has accepted the acknowledgement.
@@ -657,7 +805,9 @@ export default {
     if (!i.guild_id || !i.member || !i.id || ![2, 3, 5].includes(i.type))
       return reply("Use Better Confessions in a server.");
     if (!e.DISCORD_TOKEN || !/^[a-f0-9]{64}$/i.test(e.IDENTITY_KEY || ""))
-      return reply("The bot needs configuration.");
+      return reply(
+        "The bot token or encryption key is missing or invalid. Ask the operator to check Cloudflare secrets.",
+      );
     const button = i.type === 3 && i.message?.author?.id === e.APPLICATION_ID;
     if (button && /^report:[0-9]+$/.test(i.data.custom_id)) {
       const n = i.data.custom_id.split(":")[1];
@@ -683,26 +833,32 @@ export default {
         },
       });
     }
-    if (
-      (i.type === 2 && i.data.name === "confess") ||
-      (button && i.data.custom_id === "compose")
-    ) {
-      const cfg = await one(
-        e,
-        "SELECT feed FROM settings WHERE g=?",
-        i.guild_id,
-      );
-      if (button && cfg?.feed !== i.channel_id)
-        return reply("The feed changed. Use /confess.");
-      return cfg
-        ? Response.json({
-            type: 9,
-            data: { ...form, custom_id: "confess:" + cfg.feed },
-          })
-        : reply("Ask an administrator to run /setup first.");
+    try {
+      if (
+        (i.type === 2 && i.data.name === "confess") ||
+        (button && i.data.custom_id === "compose")
+      ) {
+        const cfg = await one(
+          e,
+          "SELECT feed FROM settings WHERE g=?",
+          i.guild_id,
+        );
+        if (button && cfg?.feed !== i.channel_id)
+          return reply("The feed changed. Use /confess.");
+        return cfg
+          ? Response.json({
+              type: 9,
+              data: { ...form, custom_id: "confess:" + cfg.feed },
+            })
+          : reply("Ask an administrator to run /setup first.");
+      }
+      if (!(await reserve(e, "interaction:" + i.id, 660)))
+        return reply(
+          "Already processed. Check the original response before starting a new command.",
+        );
+    } catch (err) {
+      return reply(explain(err));
     }
-    if (!(await reserve(e, "interaction:" + i.id, 660)))
-      return reply("Already processed.");
     ctx.waitUntil(
       finish(e, i).catch(() =>
         console.error("Could not finish an interaction."),
