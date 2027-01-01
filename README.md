@@ -6,7 +6,7 @@ A Discord confession bot for multiple servers. Members submit text privately wit
 
 > @Moderator checked confession #42 · Harassment · Audit #8
 
-The moderator chooses a public reason and confirms within 60 seconds. Bloom records the attempt, waits for Discord to acknowledge the notice, verifies the role and channel again, then decrypts and replies privately. It also tries to DM the author. A failed notice blocks the reveal. A notice can still appear if a later step fails. Changing the feed only affects new posts.
+The moderator chooses a public reason and confirms within 60 seconds. Bloom records the attempt, waits for Discord to acknowledge the notice, verifies the role and channel again, fetches the notice directly from Discord to confirm its contents and author, then decrypts and replies privately. It also tries to DM the author. A failed notice blocks the reveal. A notice can still appear if a later step fails. Changing the feed only affects new posts.
 
 ## Run it
 
@@ -29,8 +29,10 @@ npm run register
 npm start
 ~~~
 
-5. Create a server-wide text feed where @everyone can view messages and read history. Allow the bot to post, and consider denying Send Messages to members. Create a separate reports inbox hidden from @everyone. Give the bot and the chosen moderator role access. Review every role and member override for both channels. Allow members to use application commands in at least one channel.
+5. Create a server-wide text feed where @everyone can view messages and read history. Allow the bot to post, and consider denying Send Messages to members. Create a separate reports inbox hidden from @everyone. Give the bot and the chosen moderator role access. Bloom rejects feed overrides that deny viewing or history to any role or member. In the inbox, grant View Channel only to the configured moderator role and Bloom (directly or via its managed bot role). Administrators may still have access. Allow members to use application commands in at least one channel.
 6. With Manage Server, run `/setup feed:#confessions reports:#reports moderators:@Mods`. Only members with this specific role can check identities or redact posts. Administrators who can change setup or assign roles can change who qualifies.
+
+Upgrading an existing bot? Restart the worker and run `npm run register` in the same scope to enable the optional audit cursor. Existing database records are retained.
 
 ## Commands
 
@@ -39,12 +41,12 @@ npm start
 | /confess | Members | Opens a private form for up to 1,800 characters. One submission per minute. |
 | /privacy | Members | Explains identity access and retention. |
 | /report | Members | Sends a category and message link to the inbox without the reporter's name. |
-| /audit | Members | Shows the last ten checks or attempts in this server, without author IDs. |
+| /audit | Members | Shows ten logged attempts at a time without author IDs. Use /audit before:123 for entries older than audit #123. |
 | /reveal | Moderator role | Requires a public category and single-use confirmation. |
-| /redact | Moderator role | Deletes the bot's post and clears the encrypted identity. |
+| /redact | Moderator role | Erases the identity first. If Discord refuses deletion, restore access and retry the command to remove the post. |
 | /setup | Manage Server | Configures channels and role without resetting numbering. |
 
-Reports and checks have separate 30-second per-user cooldowns. Basic filtering rejects common links and mentions. Human moderation is still necessary. Failed submissions can leave gaps in numbering. Removing a post directly in Discord does not erase its stored ID. Use /redact.
+Reports and checks have separate 30-second per-user cooldowns. Basic filtering rejects common links and mentions. Human moderation is still necessary. Failed submissions can leave gaps in numbering. If Discord returns a message ID but saving it fails, Bloom attempts to delete the message. A network failure or crash can still leave a post without a database record. Removing a post directly in Discord does not erase its stored ID. Use /redact.
 
 ## Storage and hosting
 
@@ -62,7 +64,7 @@ Alternatively set DATABASE_URL to a dedicated PostgreSQL database, including Sup
 
 - Author IDs use AES-256-GCM with random nonces and server, number and channel binding. Keep the key separate from database backups. Access expires after 30 days. Cleanup runs on startup and every minute while online. Backups can retain older data.
 - Audit attempts persist with moderator ID, category, number and time. A database trigger rejects ordinary edits, deletion and truncation. Database owners can override it. Operators with the key and database can bypass the bot. Discord and bot infrastructure process submissions.
-- Discord admins can delete notices or change channel visibility. The bot checks @everyone permissions, which cannot guarantee every member sees a notice. Avoid role-specific visibility restrictions. The audit list remains available if a notice is deleted.
+- Discord admins can delete notices or change channel visibility. Bloom checks visibility and verifies the notice immediately before reading the encrypted ID. It cannot guarantee that everyone sees it or prevent deletion after verification. The audit list remains available if a notice is deleted.
 - Screenshots, wording and timing can identify people. Never promise absolute anonymity. Restrict host access and avoid logging interaction payloads.
 
 ## Verify before launch

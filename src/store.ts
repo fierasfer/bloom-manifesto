@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS bloom.settings(g text primary key, channel text not n
 CREATE TABLE IF NOT EXISTS bloom.posts(g text,n integer,channel text not null,msg text, secret text, expires timestamptz not null default now()+interval '30 days', primary key(g,n));
 CREATE TABLE IF NOT EXISTS bloom.limits(bucket text primary key,until_at timestamptz not null);
 CREATE TABLE IF NOT EXISTS bloom.audit(id bigint generated always as identity primary key,g text not null,n integer not null,moderator text not null,reason text not null,at timestamptz not null default now());
+CREATE INDEX IF NOT EXISTS bloom_audit_history ON bloom.audit (g,id DESC);
 CREATE OR REPLACE FUNCTION bloom.immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'Audit history is append-only'; END $$;
 DROP TRIGGER IF EXISTS protect_audit ON bloom.audit;
@@ -112,6 +113,7 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
       user: string,
       channel: string,
       send: (n: number) => Promise<string>,
+      rollback?: (id: string) => Promise<void>,
     ) {
       await limit(g, user, "publish");
       const row = await one<{ n: number }>(
@@ -137,16 +139,24 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
         channel,
         secret,
       );
+      let msg: string | undefined;
       try {
-        const msg = await send(n);
-        await q("update bloom.posts set msg=$3 where g=$1 and n=$2", g, n, msg);
-        return n;
-      } catch (err) {
-        await q(
-          "delete from bloom.posts where g=$1 and n=$2 and msg is null",
+        msg = await send(n);
+        requireThat(msg, "Discord did not confirm publication.");
+        const saved = await one(
+          "update bloom.posts set msg=$3 where g=$1 and n=$2 and msg is null returning n",
           g,
           n,
+          msg,
         );
+        requireThat(saved, "Could not record the post.");
+        return n;
+      } catch (err) {
+        try {
+          if (msg && rollback) await rollback(msg);
+        } finally {
+          await q("delete from bloom.posts where g=$1 and n=$2", g, n);
+        }
         throw err;
       }
     },
@@ -155,7 +165,11 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
       n: number,
       mod: string,
       reason: string,
-      authorize: (role: string, channel: string) => Promise<void>,
+      authorize: (
+        role: string,
+        channel: string,
+        receipt?: string,
+      ) => Promise<void>,
       announce: (channel: string, id: string) => Promise<string>,
     ) {
       requireThat(reasons.includes(reason), "Choose a valid reason.");
@@ -175,11 +189,12 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
       // No ciphertext lookup or decryption until Discord acknowledges the public post.
       const receipt = await announce(channel, audit.id);
       requireThat(receipt, "Notification failed. Access denied.");
-      await authorize((await config(g)).role, channel);
+      await authorize((await config(g)).role, channel, receipt);
       const row = await one<{ secret: string }>(
-        "select secret from bloom.posts where g=$1 and n=$2 and secret is not null and expires>now()",
+        "select secret from bloom.posts where g=$1 and n=$2 and secret is not null and expires>now() and msg is not null and exists (select 1 from bloom.settings where g=$1 and role=$3)",
         g,
         n,
+        role,
       );
       requireThat(row, "The identity is no longer available.");
       const data = Buffer.from(row.secret, "base64");
@@ -191,11 +206,26 @@ on conflict(g) do update set channel=$2,role=$3,reports=$4`,
         d.final(),
       ]).toString();
     },
-    audit: (g: string) =>
-      q<{ n: number; moderator: string; reason: string; ts: string }>(
-        "select n,moderator,reason,floor(extract(epoch from at))::text as ts from bloom.audit where g=$1 order by id desc limit 10",
+    audit: (g: string, before?: string) =>
+      q<{
+        audit_id: string;
+        n: number;
+        moderator: string;
+        reason: string;
+        ts: string;
+      }>(
+        "select id::text as audit_id,n,moderator,reason,floor(extract(epoch from at))::text as ts from bloom.audit where g=$1 and ($2::bigint is null or id<$2) order by id desc limit 10",
         g,
+        before ?? null,
       ),
+    async eraseIdentity(g: string, n: number) {
+      const result = await one(
+        "update bloom.posts set secret=null where g=$1 and n=$2 and msg is not null returning n",
+        g,
+        n,
+      );
+      requireThat(result, "Confession unavailable.");
+    },
     redact: (g: string, n: number) =>
       q(
         "update bloom.posts set secret=null,msg=null where g=$1 and n=$2",

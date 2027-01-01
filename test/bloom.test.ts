@@ -173,3 +173,173 @@ test("concurrent duplicate submission is rate limited", async () => {
   );
   assert.equal(outcomes.filter((x) => x.status === "fulfilled").length, 1);
 });
+
+import {
+  PermissionsBitField,
+  PermissionFlagsBits as P,
+  type TextChannel,
+} from "discord.js";
+import { verifyNotice, checkOverrides } from "../src/visibility.ts";
+import { registration } from "../src/commands.ts";
+
+test("guild registrations omit global contexts without changing global commands", () => {
+  assert.ok(registration("guild").every((c) => !("contexts" in c)));
+  assert.ok(
+    registration().every(
+      (c) =>
+        "contexts" in c && Array.isArray(c.contexts) && c.contexts.length === 1,
+    ),
+  );
+});
+function override(id: string, deny = 0n, allow = 0n) {
+  return {
+    id,
+    deny: new PermissionsBitField(deny),
+    allow: new PermissionsBitField(allow),
+  };
+}
+test("feed visibility rejects hidden history and member exclusions but permits read-only feeds", () => {
+  for (const flag of [P.ViewChannel, P.ReadMessageHistory])
+    assert.throws(() =>
+      checkOverrides([override("member", flag)], "guild", "bot"),
+    );
+  checkOverrides([override("member", P.SendMessages)], "guild", "bot");
+});
+test("inbox permits Bloom and moderators but rejects unrelated grants", () => {
+  const grant = (id: string) => override(id, 0n, P.ViewChannel);
+  checkOverrides(
+    ["bot", "mods", "managed"].map(grant),
+    "guild",
+    "bot",
+    "mods",
+    "managed",
+  );
+  assert.throws(() => checkOverrides([grant("other")], "guild", "bot", "mods"));
+});
+test("notice verification requires a fresh matching message from this bot", async () => {
+  const msg = {
+    id: "123",
+    author: { id: "bot" },
+    channelId: "feed",
+    content: "expected",
+  };
+  const feed = {
+    id: "feed",
+    messages: {
+      fetch: async (options: unknown) => {
+        assert.deepEqual(options, {
+          force: true,
+          cache: false,
+          message: "123",
+        });
+        return msg;
+      },
+    },
+  } as unknown as TextChannel;
+  await verifyNotice(feed, "123", "bot", "expected");
+  await assert.rejects(verifyNotice(feed, "123", "bot", "changed"));
+  await assert.rejects(verifyNotice(feed, "123", "another bot", "expected"));
+});
+test("removed notice stops a reveal after posting and before secret lookup", async () => {
+  await seed("removed");
+  const query = db.query;
+  let reads = 0;
+  db.query = async (sql, p) => {
+    if (sql.startsWith("select secret from")) reads++;
+    return query(sql, p);
+  };
+  try {
+    await assert.rejects(
+      app.reveal(
+        "removed",
+        1,
+        "mod",
+        reason,
+        async (_, channel, receipt) => {
+          if (receipt)
+            await verifyNotice(
+              {
+                id: channel,
+                messages: {
+                  fetch: async () => {
+                    throw Error("Unknown message");
+                  },
+                },
+              } as unknown as TextChannel,
+              receipt,
+              "bot",
+              "expected",
+            );
+        },
+        sent,
+      ),
+      /Unknown message/,
+    );
+    assert.equal(reads, 0);
+  } finally {
+    db.query = query;
+  }
+});
+test("redaction blocks an in-flight reveal even when message deletion must be retried", async () => {
+  await seed("redact");
+  await assert.rejects(
+    app.reveal("redact", 1, "mod", reason, allow, async () => {
+      await app.eraseIdentity("redact", 1);
+      return "sent";
+    }),
+    /no longer available/,
+  );
+  const post = await app.post("redact", 1);
+  assert.equal(post.live, false);
+  assert.equal(post.msg, "receipt");
+  await app.eraseIdentity("redact", 1);
+  await app.redact("redact", 1);
+  await assert.rejects(app.post("redact", 1));
+});
+test("setup change during authorization cancels the old request", async () => {
+  await seed("reconfigure");
+  await assert.rejects(
+    app.reveal("reconfigure", 1, "mod", reason, allow, async () => {
+      await app.setup("reconfigure", { ...cfg, role: "new" });
+      return "posted";
+    }),
+    /no longer available/,
+  );
+});
+test("older audit entries are reachable without leaking other servers or repeating rows", async () => {
+  await seed("pages");
+  for (let i = 0; i < 11; i++)
+    await app.reveal("pages", 1, "m" + i, reason, allow, sent);
+  const first = await app.audit("pages");
+  assert.equal(first.length, 10);
+  const older = await app.audit("pages", first[9].audit_id);
+  assert.deepEqual(
+    older.map((x) => x.moderator),
+    ["m0"],
+  );
+});
+test("database failure after sending rolls back the public post and identity", async () => {
+  await app.setup("rollback", cfg);
+  const query = db.query;
+  db.query = async (sql, p) => {
+    if (sql.startsWith("update bloom.posts set msg="))
+      throw Error("write failed");
+    return query(sql, p);
+  };
+  const deleted: string[] = [];
+  try {
+    await assert.rejects(
+      app.publish("rollback", author, "feed", sent, async (id) => {
+        deleted.push(id);
+      }),
+      /write failed/,
+    );
+    assert.deepEqual(deleted, ["receipt"]);
+    assert.equal(
+      (await query("select * from bloom.posts where g='rollback'", [])).length,
+      0,
+    );
+  } finally {
+    db.query = query;
+  }
+});

@@ -1,3 +1,4 @@
+import { checkOverrides, verifyNotice } from "./visibility.ts";
 import {
   Client,
   GatewayIntentBits,
@@ -33,11 +34,19 @@ const fail = () =>
   console.error(
     "Operation failed. Check permissions, connectivity and database health.",
   );
-async function channel(g: Guild, id: string, feed = true) {
+async function channel(g: Guild, id: string, inboxRole?: string) {
   const ch = await g.channels.fetch(id, { force: true });
   requireThat(
     ch?.type === ChannelType.GuildText,
     "The configured channel is missing.",
+  );
+  const feed = !inboxRole;
+  checkOverrides(
+    ch.permissionOverwrites.cache.values(),
+    g.id,
+    g.client.user.id,
+    inboxRole,
+    g.members.me?.roles.botRole?.id,
   );
   const everyone = ch.permissionsFor(g.roles.everyone);
   const me = ch.permissionsFor(g.members.me!);
@@ -53,6 +62,16 @@ async function channel(g: Guild, id: string, feed = true) {
       ? "The original feed must be visible with history to @everyone."
       : "The report inbox must be private.",
   );
+  if (inboxRole) {
+    const role = await g.roles.fetch(inboxRole, { force: true });
+    requireThat(
+      role &&
+        role.id !== g.id &&
+        !role.managed &&
+        ch.permissionsFor(role).has([P.ViewChannel, P.ReadMessageHistory]),
+      "Choose a moderator role with access to the private inbox.",
+    );
+  }
   return ch;
 }
 async function authorize(g: Guild, user: string, role: string) {
@@ -88,19 +107,23 @@ async function run(i: Interaction) {
       pending.delete(i.customId);
       await i.deferReply(privateReply);
       const { n, reason } = request;
+      let noticeText = "";
       const author = await service.reveal(
         g,
         n,
         user,
         reason,
-        async (role, id) => {
+        async (role, id, receipt) => {
           await authorize(guild, user, role);
-          await channel(guild, id);
+          const feed = await channel(guild, id);
+          if (receipt)
+            await verifyNotice(feed, receipt, guild.client.user.id, noticeText);
         },
         async (id, audit) => {
           const feed = await channel(guild, id);
+          noticeText = `<@${user}> checked confession #${n} · ${reason} · Audit #${audit}`;
           const receipt = await feed.send({
-            content: `<@${user}> checked confession #${n} · ${reason} · Audit #${audit}`,
+            content: noticeText,
             allowedMentions: { users: [user] },
           });
           requireThat(receipt.channelId === id, "Audit channel mismatch.");
@@ -132,16 +155,22 @@ async function run(i: Interaction) {
         "Use plain text without links or mentions.",
       );
       const feed = await channel(guild, cfg.channel);
-      const n = await service.publish(g, user, feed.id, async (no) => {
-        const embed = new EmbedBuilder()
-          .setTitle(`Confession #${no}`)
-          .setDescription(body)
-          .setColor(0x8764ce)
-          .setFooter({
-            text: `Anonymous  •  /report number:${no}  •  /privacy`,
-          });
-        return (await feed.send({ embeds: [embed] })).id;
-      });
+      const n = await service.publish(
+        g,
+        user,
+        feed.id,
+        async (no) => {
+          const embed = new EmbedBuilder()
+            .setTitle(`Confession #${no}`)
+            .setDescription(body)
+            .setColor(0x8764ce)
+            .setFooter({
+              text: `Anonymous  •  /report number:${no}  •  /privacy`,
+            });
+          return (await feed.send({ embeds: [embed] })).id;
+        },
+        (id) => feed.messages.delete(id),
+      );
       return await reply(`Posted #${n} in <#${feed.id}>.`);
     }
     const o = i.options;
@@ -155,20 +184,11 @@ async function run(i: Interaction) {
         "Manage Server permission required.",
       );
       const feed = await channel(guild, o.getChannel("feed", true).id);
+      const role = o.getRole("moderators", true);
       const reports = await channel(
         guild,
         o.getChannel("reports", true).id,
-        false,
-      );
-      const role = await guild.roles.fetch(o.getRole("moderators", true).id);
-      requireThat(
-        role &&
-          role.id !== g &&
-          !role.managed &&
-          reports
-            .permissionsFor(role)
-            .has([P.ViewChannel, P.ReadMessageHistory]),
-        "Choose a moderator role with access to the private inbox.",
+        role.id,
       );
       await service.setup(g, {
         channel: feed.id,
@@ -180,17 +200,24 @@ async function run(i: Interaction) {
       );
     }
     if (i.commandName === "audit") {
-      const rows = await service.audit(g);
+      const before = o.getString("before") ?? undefined;
+      requireThat(
+        !before ||
+          (/^[1-9][0-9]{0,18}$/.test(before) &&
+            BigInt(before) <= 9223372036854775807n),
+        "Enter a positive audit number without #.",
+      );
+      const rows = await service.audit(g, before);
       return await reply(
         rows.length
-          ? "Recent checks (includes attempts that failed):\n" +
+          ? "Checks including failed attempts. Use /audit before with the last audit ID for older entries.\n" +
               rows
                 .map(
                   (r) =>
-                    `<t:${r.ts}:R> · <@${r.moderator}> · #${r.n} · ${r.reason}`,
+                    `Audit #${r.audit_id} · <t:${r.ts}:R> · <@${r.moderator}> · #${r.n} · ${r.reason}`,
                 )
                 .join("\n")
-          : "No identity checks recorded.",
+          : "No checks found in this range.",
       );
     }
     const cfg = await service.config(g);
@@ -200,7 +227,7 @@ async function run(i: Interaction) {
     if (i.commandName === "report") {
       requireThat(reasons.includes(reason), "Choose a report category.");
       await service.limit(g, user, "report");
-      const inbox = await channel(guild, cfg.reports, false);
+      const inbox = await channel(guild, cfg.reports, cfg.role);
       await inbox.send(
         `Reported confession #${n} · ${reason}\nhttps://discord.com/channels/${g}/${post.channel}/${post.msg}`,
       );
@@ -208,15 +235,17 @@ async function run(i: Interaction) {
     }
     await authorize(guild, user, cfg.role);
     if (i.commandName === "redact") {
-      const feed = await guild.channels.fetch(post.channel);
-      requireThat(
-        feed?.type === ChannelType.GuildText && post.msg,
-        "Original channel unavailable.",
-      );
+      await service.eraseIdentity(g, n);
       try {
-        await feed.messages.delete(post.msg);
+        const feed = await guild.channels.fetch(post.channel, { force: true });
+        if (feed?.type === ChannelType.GuildText && post.msg)
+          await feed.messages.delete(post.msg);
+        else throw new Error("Cannot verify channel");
       } catch (error) {
-        if ((error as { code?: number }).code !== 10008) throw error;
+        if (![10008, 10003].includes((error as { code: number }).code))
+          return await reply(
+            "Identity erased. Could not remove the Discord post. Restore channel access and retry /redact.",
+          );
       }
       await service.redact(g, n);
       return await reply(`Removed #${n} and its stored identity.`);

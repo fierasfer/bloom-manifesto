@@ -61,7 +61,12 @@ export const commands = [
   command("privacy", "See who can access your identity and for how long"),
   command(
     "audit",
-    "Review the ten most recent identity checks, including attempts",
+    "Review ten logged identity checks at a time",
+  ).addStringOption((o) =>
+    o
+      .setName("before")
+      .setDescription("Show checks older than this audit ID")
+      .setMaxLength(19),
   ),
   reason(
     "reveal",
@@ -92,4 +97,8 @@ export function modal(channel: string) {
             ),
         ),
     );
+}
+
+export function registration(guild?: string) {
+  return guild ? commands.map(({ contexts, ...command }) => command) : commands;
 }

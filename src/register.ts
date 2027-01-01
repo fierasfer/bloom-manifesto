@@ -1,8 +1,9 @@
 import { REST, Routes } from "discord.js";
-import { commands } from "./commands.ts";
+import { registration } from "./commands.ts";
 const { DISCORD_TOKEN, APPLICATION_ID, GUILD_ID } = process.env;
 if (!DISCORD_TOKEN || !APPLICATION_ID)
   throw Error("Set DISCORD_TOKEN and APPLICATION_ID.");
+const commands = registration(GUILD_ID);
 const route = GUILD_ID
   ? Routes.applicationGuildCommands(APPLICATION_ID, GUILD_ID)
   : Routes.applicationCommands(APPLICATION_ID);
