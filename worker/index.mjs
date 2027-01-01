@@ -38,6 +38,7 @@ async function api(e, path, method = "GET", data, webhook = false) {
 }
 export async function maintain(e) {
   await e.DB.batch([
+    sql(e, "DELETE FROM reports WHERE expires<=unixepoch()"),
     sql(e, "DELETE FROM transient WHERE expires<=unixepoch()"),
     sql(
       e,
@@ -45,7 +46,7 @@ export async function maintain(e) {
     ),
   ]);
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
-  const key = e.GUILD_ID + ":2";
+  const key = e.GUILD_ID + ":3";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -254,10 +255,17 @@ export async function handle(e, i) {
   if (cmd === "privacy") return privateData(privacy);
   if (cmd === "setup") {
     check(BigInt(i.member.permissions) & 40n, "Manage Server required.");
-    const { feed, reports, moderators } = options;
+    const { feed, reports = null, moderators = "owner" } = options;
     check(feed !== reports);
     await channel(e, g, feed);
-    await channel(e, g, reports, moderators);
+    if (moderators !== "owner") {
+      const roles = await api(e, "/guilds/" + g + "/roles");
+      check(
+        roles.some((r) => r.id === moderators && !r.managed && r.id !== g),
+        "Choose a regular moderator role.",
+      );
+    }
+    if (reports) await channel(e, g, reports, moderators);
     await sql(
       e,
       "INSERT INTO settings(g,feed,inbox,role) VALUES(?,?,?,?) ON CONFLICT(g) DO UPDATE SET feed=excluded.feed,inbox=excluded.inbox,role=excluded.role",
@@ -267,7 +275,7 @@ export async function handle(e, i) {
       moderators,
     ).run();
     return privateData(
-      `Feed <#${feed}> · Reports <#${reports}> · Moderators <@&${moderators}>`,
+      `Ready in <#${feed}>. Access: ${moderators === "owner" ? "server owner only" : "<@&" + moderators + ">"}. Use /reports privately.`,
     );
   }
   if (cmd === "audit") {
@@ -344,6 +352,59 @@ export async function handle(e, i) {
     }
     return privateData(`Posted #${n} in <#${cfg.feed}>.`);
   }
+  async function authorize() {
+    if (cfg.role === "owner") {
+      const server = await api(e, "/guilds/" + g);
+      check(server.owner_id === u, "Server owner required.");
+    } else {
+      check(
+        cfg.role !== g && i.member.roles.includes(cfg.role),
+        "Moderator role required.",
+      );
+      const member = await api(e, "/guilds/" + g + "/members/" + u);
+      check(member.roles.includes(cfg.role), "Moderator access changed.");
+    }
+    check(
+      (await settings(e, g)).role === cfg.role,
+      "Moderator access changed.",
+    );
+  }
+  if (cmd === "reports") {
+    await authorize();
+    const before = options.before ?? "9223372036854775807";
+    check(
+      /^[1-9]\d{0,18}$/.test(before) && BigInt(before) <= 9223372036854775807n,
+      "Invalid report ID.",
+    );
+    const { results } = await sql(
+      e,
+      "SELECT r.id,r.n,r.reason,p.feed,p.msg FROM reports r JOIN posts p ON p.g=r.g AND p.n=r.n WHERE r.g=? AND r.id<CAST(? AS INTEGER) AND r.expires>unixepoch() AND p.msg IS NOT NULL ORDER BY r.id DESC LIMIT 10",
+      g,
+      before,
+    ).all();
+    return privateData(
+      results.length
+        ? results
+            .map(
+              (r) =>
+                "Report #" +
+                r.id +
+                " · " +
+                r.reason +
+                " · [Confession #" +
+                r.n +
+                "](https://discord.com/channels/" +
+                g +
+                "/" +
+                r.feed +
+                "/" +
+                r.msg +
+                ")",
+            )
+            .join("\n")
+        : "No recent reports.",
+    );
+  }
   let { number: n, reason } = options;
   if (cmd === "confirm") {
     const ticket = await one(
@@ -369,23 +430,21 @@ export async function handle(e, i) {
   if (cmd === "report") {
     check(reasons.includes(reason));
     await cooldown(e, g, u, "report");
+    if (!cfg.inbox) {
+      await sql(
+        e,
+        "INSERT INTO reports(g,n,reason,expires) VALUES(?,?,?,unixepoch()+2592000)",
+        g,
+        n,
+        reason,
+      ).run();
+      return privateData("Report delivered privately without your name.");
+    }
     await channel(e, g, cfg.inbox, cfg.role);
     await send(e, cfg.inbox, {
       content: `Reported confession #${n} · ${reason}\nhttps://discord.com/channels/${g}/${feed}/${msg}`,
     });
     return privateData("Report delivered without your name.");
-  }
-  check(
-    cfg.role !== g && i.member.roles.includes(cfg.role),
-    "Moderator role required.",
-  );
-  async function authorize() {
-    const member = await api(e, "/guilds/" + g + "/members/" + u);
-    check(
-      member.roles.includes(cfg.role) &&
-        (await settings(e, g)).role === cfg.role,
-      "Moderator access changed.",
-    );
   }
   await authorize();
   if (cmd === "redact") {

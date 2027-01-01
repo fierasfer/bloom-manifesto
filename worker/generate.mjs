@@ -1,6 +1,27 @@
 import { registration, modal } from "../src/commands.ts";
 import { writeFileSync } from "node:fs";
 const commands = registration("test");
+const setup = commands.find((c) => c.name === "setup");
+setup.description =
+  "Choose one public confession channel and optionally a moderator role";
+setup.options = setup.options.filter((x) => x.name !== "reports");
+setup.options[1].required = false;
+setup.options[1].description =
+  "Optional moderator role. Defaults to server owner only.";
+commands.push({
+  name: "reports",
+  type: 1,
+  description: "Privately review anonymous reports from the last 30 days",
+  options: [
+    {
+      type: 3,
+      name: "before",
+      description: "Show reports older than this report ID",
+      max_length: 19,
+      required: false,
+    },
+  ],
+});
 const form = modal("CHANNEL").toJSON();
 writeFileSync(
   new URL("./forms.mjs", import.meta.url),

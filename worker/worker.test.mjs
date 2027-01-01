@@ -42,6 +42,7 @@ async function discord(req) {
     if (req.method === "PUT") commands = body;
     return Response.json(commands);
   }
+  if (path === "/guilds/guild") return Response.json({ owner_id: "owner" });
   if (path.endsWith("/roles"))
     return Response.json([
       { id: "guild", permissions: "84992" },
@@ -126,7 +127,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 7);
+  assert.equal(commands.length, 8);
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -213,7 +214,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
             moderators: "mods",
           })
         ).content,
-        /Feed/,
+        /Ready in/,
       );
       const modal = await run("confess", {}, "author");
       const submit = {
@@ -244,6 +245,32 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       (await run("reveal", opts, "author")).content,
       /role required/,
     );
+  });
+  await t.test("one-channel setup and owner-only review", async () => {
+    assert.deepEqual(
+      commands
+        .find((c) => c.name === "setup")
+        .options.filter((o) => o.required)
+        .map((o) => o.name),
+      ["feed"],
+    );
+    assert.match(
+      (await run("setup", { feed: "feed" }, "owner")).content,
+      /owner only/,
+    );
+    assert.match((await run("report", opts, "visitor")).content, /privately/);
+    assert.match(
+      (await run("reports", {}, "visitor")).content,
+      /owner required/,
+    );
+    const result = await run("reports", {}, "owner");
+    assert.match(result.content, /Harassment/);
+    assert.ok(!result.content.includes("visitor"));
+    assert.match((await run("reveal", opts, "mod")).content, /owner required/);
+    const ticket = await confirm("owner");
+    assert.match((await run("", {}, "owner", ticket)).content, /author/);
+    await run("setup", { feed: "feed", moderators: "mods" });
+    dm = null;
   });
   await t.test(
     "confirmation binding, deleted notice and hidden channel deny access",
