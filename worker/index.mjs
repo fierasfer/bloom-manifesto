@@ -351,6 +351,32 @@ async function settings(e, g) {
   check(cfg, "Ask a server manager to run /setup first.");
   return cfg;
 }
+export function confessionCard(n, body) {
+  const content =
+    body.length <= 160 && !body.includes("\n") ? "## " + body : body;
+  return {
+    flags: 32768,
+    components: [
+      {
+        type: 17,
+        accent_color: 0x9899ce,
+        components: [
+          { type: 10, content: "### Confession #" + n },
+          { type: 14, divider: true, spacing: 1 },
+          { type: 10, content },
+          { type: 14, divider: false, spacing: 2 },
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 1, label: "Confess", custom_id: "compose" },
+              { type: 2, style: 2, label: "Report", custom_id: "report:" + n },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
 export async function handle(e, i) {
   const g = i.guild_id,
     u = i.member.user.id,
@@ -451,24 +477,7 @@ export async function handle(e, i) {
     check(row, "The feed changed before posting. Open /confess again.");
     const n = row.seq;
     const secret = await crypt(e, `${g}:${n}:${cfg.feed}`, u);
-    const msg = await send(e, cfg.feed, {
-      embeds: [
-        {
-          description: body,
-          color: 0x9899ce,
-          footer: { text: `Confession #${n}` },
-        },
-      ],
-      components: [
-        {
-          type: 1,
-          components: [
-            { type: 2, style: 1, label: "Confess", custom_id: "compose" },
-            { type: 2, style: 2, label: "Report", custom_id: "report:" + n },
-          ],
-        },
-      ],
-    });
+    const msg = await send(e, cfg.feed, confessionCard(n, body));
     try {
       await sql(
         e,

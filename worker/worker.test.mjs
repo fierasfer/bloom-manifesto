@@ -82,7 +82,7 @@ async function discord(req) {
     return Response.json({});
   }
   if (path === "/channels/feed/messages") {
-    if (body.embeds) posted = body;
+    if (body.flags === 32768) posted = body;
     else
       notice = {
         author: { id: "bot" },
@@ -90,7 +90,7 @@ async function discord(req) {
         channel_id: "feed",
         content: body.content,
       };
-    return Response.json(body.embeds ? { id: "original" } : notice);
+    return Response.json(body.flags === 32768 ? { id: "original" } : notice);
   }
   if (path.endsWith("/messages/notice") && !missing)
     return Response.json(notice);
@@ -240,14 +240,18 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     },
   );
   await t.test(
-    "compact post buttons open private confession and report forms",
+    "expanded post buttons open private confession and report forms",
     async () => {
-      const buttons = posted.components[0].components;
+      const buttons = posted.components[0].components.at(-1).components;
       assert.deepEqual(
         buttons.map((b) => b.label),
         ["Confess", "Report"],
       );
-      assert.equal(posted.embeds[0].footer.text, "Confession #1");
+      assert.equal(
+        posted.components[0].components[0].content,
+        "### Confession #1",
+      );
+      assert.equal(posted.components[0].components[2].content, "## Test text");
       const click = (b) =>
         run("", {}, "reader", {
           type: 3,
@@ -387,4 +391,17 @@ test("logs errors distinguish public access, extra roles and member overrides", 
   run(valid);
   assert.throws(() => run([...valid, allow("extra")]), /grant for <@&extra>/);
   assert.throws(() => run([...valid, allow("user", 1)]), /grant for <@user>/);
+});
+
+import { confessionCard } from "./index.mjs";
+test("long and multiline posts keep their full text and spacing", () => {
+  for (const body of ["a".repeat(1800), "first\nsecond"]) {
+    const card = confessionCard(12, body);
+    assert.equal(card.components[0].type, 17);
+    assert.equal(card.components[0].components[2].content, body);
+    assert.equal(
+      card.components[0].components[4].components[1].custom_id,
+      "report:12",
+    );
+  }
 });
