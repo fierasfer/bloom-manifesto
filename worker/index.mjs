@@ -1,4 +1,3 @@
-import { dashboard } from "./dashboard.mjs";
 import { commands, form, reasons, outcomes } from "./forms.mjs";
 const enc = new TextEncoder(),
   text = (s) => enc.encode(s);
@@ -84,7 +83,6 @@ export async function maintain(e) {
   await cleanApproval(e);
   await e.DB.batch([
     sql(e, "DELETE FROM server_limits WHERE expires<=unixepoch()"),
-    sql(e, "DELETE FROM dash_sessions WHERE expires<=unixepoch()"),
   ]);
   await sql(
     e,
@@ -92,7 +90,7 @@ export async function maintain(e) {
   ).run();
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
   await maintainPanels(e);
-  const key = e.GUILD_ID + ":8";
+  const key = e.GUILD_ID + ":9";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -110,7 +108,8 @@ export async function maintain(e) {
     "/applications/" + app.id + "/guilds/" + e.GUILD_ID + "/commands";
   // Only replace the test server set when dedicated to Better Confessions. Do not bulk-delete unrelated commands.
   const current = await api(e, base);
-  const names = new Set(commands.map((c) => c.name));
+  // Allow the retired BBC command during registration, so bulk replacement removes it.
+  const names = new Set([...commands.map((c) => c.name), "dashboard"]);
   check(
     current.every((c) => c.type === 1 && names.has(c.name)),
     "Unrelated commands present. Registration paused.",
@@ -1764,7 +1763,7 @@ const tutorialPages = {
     "**3. Manage feeds** — `/feeds action:add channel:` enables another channel (up to 10). Use `/panel` if the single Confess button needs refreshing.",
     "**4. Customize** — `/appearance` changes the post heading/color/style. `/categories values:`, `/word-filter values:` and `/reveal-reasons values:` accept entries separated by |. Use off for categories/filters, default for reveal reasons.",
     "**5. Test** — Try a harmless confession, reply, poll and private report using test accounts. Confirm that a non-moderator cannot check identities. Keep a private logs channel and review reports regularly.",
-    "**6. Dashboard** — Use `/dashboard` for Discord sign-in, feed settings, approval and rate limits. `/approval enabled:true` creates an optional private queue; `/rate-limit` configures cooldowns and the server cap. Configuration requires Manage Server or Administrator.",
+    "**6. Approval and rate limits** — `/approval enabled:true` creates an optional private queue; `/rate-limit` configures cooldowns and the server cap. All configuration is done via Discord commands and requires Manage Server or Administrator.",
   ].join("\n\n"),
 };
 function tutorialPage(topic = "members") {
@@ -1894,25 +1893,6 @@ export async function handle(e, i) {
     );
   }
   const cfg = await settings(e, g);
-  if (cmd === "dashboard")
-    return {
-      ...privateData(
-        "Open the server administration dashboard. Sign in with Discord; only server managers can change configuration.",
-      ),
-      components: [
-        {
-          type: 1,
-          components: [
-            {
-              type: 2,
-              style: 5,
-              label: "Open dashboard",
-              url: new URL("/dashboard", e.INTERACTIONS_URL).href,
-            },
-          ],
-        },
-      ],
-    };
   if (cmd === "rate-limit") {
     requireManager(i);
     return setRates(e, g, cfg, options);
@@ -2653,36 +2633,6 @@ export default {
   },
   async fetch(req, e, ctx) {
     const path = new URL(req.url).pathname;
-    if (
-      path === "/dashboard" ||
-      path === "/oauth/login" ||
-      path === "/oauth/callback"
-    )
-      try {
-        return await dashboard(req, e, {
-          sql,
-          one,
-          crypt,
-          tagFor,
-          reserve,
-          check,
-          api,
-          settings,
-          prefs,
-          rateConfig,
-          approvalConfig,
-          feeds,
-          handle,
-          explain,
-          parseLabels,
-          filterInput,
-        });
-      } catch {
-        return new Response("Dashboard could not complete the request.", {
-          status: 503,
-          headers: { "Cache-Control": "no-store" },
-        });
-      }
     if (path === "/" && req.method === "GET")
       return new Response(
         "Bloom's Better Confessions · Discord interactions service\nUse /privacy in Discord for details.",

@@ -172,7 +172,6 @@ export const commands = [
     ],
     true,
   ),
-  cmd("dashboard", "Open your server administration dashboard"),
   cmd("privacy", "See who can access your identity and for how long"),
   cmd("audit", "Review public identity check receipts", [
     string("before", "Audit ID cursor", false, { max_length: 19 }),

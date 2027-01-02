@@ -13,7 +13,6 @@ const verify_key = publicKey
   .toString("hex");
 const env = {
   DISCORD_TOKEN: "mock",
-  DISCORD_CLIENT_SECRET: "mock-secret",
   IDENTITY_KEY: randomBytes(32).toString("hex"),
   APPLICATION_ID: "bot",
   GUILD_ID: "guild",
@@ -25,7 +24,8 @@ let reply,
   posted,
   missing = false,
   hidden = false,
-  commands = [],
+  commands = [{type:1,name:"dashboard"}],
+  globalCommands = [{type:1,name:"dashboard"}],
   seq = 0,
   report,
   dm,
@@ -38,9 +38,6 @@ let panelSeq = 0;
 let approvalChannel;
 async function discord(req) {
   const path = new URL(req.url).pathname.slice("/api/v10".length);
-  if (path === "/oauth2/token") return Response.json({access_token:"mock-oauth"});
-  if (path === "/users/@me") return Response.json({id:"dashadmin",username:"Dash Admin"});
-  if (path === "/users/@me/guilds") return Response.json([{id:"guild",name:"Test Server",permissions:"32"},{id:"outsider",name:"Other",permissions:"0"}]);
   const body = req.method === "DELETE" ? {} : req.body ? await req.json() : {};
   if (path.startsWith("/webhooks/")) {
     reply = body;
@@ -51,8 +48,12 @@ async function discord(req) {
   if (path === "/applications/@me")
     return Response.json({ id: "bot", verify_key });
   if (path.endsWith("/commands")) {
-    if (req.method === "PUT") commands = body;
-    return Response.json(commands);
+    if(path.includes("/guilds/")){
+      if (req.method === "PUT") commands = body;
+      return Response.json(commands);
+    }
+    if(req.method === "PUT") globalCommands=body;
+    return Response.json(globalCommands);
   }
   if (path === "/guilds/guild/channels") {
     if(req.method==="POST") {
@@ -73,13 +74,12 @@ async function discord(req) {
     return Response.json([
       { id: "guild", permissions: "84992" },
       { id: "mods", permissions: "0" },
-      { id: "admins", permissions: "32", name:"Admins" },
     ]);
   if (path.startsWith("/guilds/guild/members/")) {
     let id = path.split("/").pop();
     return Response.json({
       user: { id },
-      roles: id === "bot" || revoked ? [] : id === "dashadmin" ? ["mods","admins"] : ["mods"],
+      roles: id === "bot" || revoked ? [] : ["mods"],
     });
   }
   if (path === "/users/@me/channels") return Response.json({ id: "dm" });
@@ -219,7 +219,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
             contents:
               "import w from './index.mjs'; export default {fetch:(r,e,c)=>new URL(r.url).pathname==='/cron'?w.scheduled(null,e).then(()=>new Response('ok')):w.fetch(r,e,c)}",
           },
-          ...["index.mjs", "forms.mjs", "dashboard.mjs"].map((name) => ({
+          ...["index.mjs", "forms.mjs"].map((name) => ({
             type: "ESModule",
             path: root + name,
           })),
@@ -260,6 +260,12 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   await db.exec(v6);
   const v8=readFileSync(root+"upgrade-v8.sql","utf8").split("\n").filter(l=>l.trim()&&!l.startsWith("--")).join("\n");
   await db.exec(v8); await db.exec(v8);
+  await db.prepare("INSERT INTO dash_sessions(id,data,expires) VALUES('old-session','encrypted-test',unixepoch()+3600)").run();
+  await db.prepare("INSERT INTO transient(k,expires,v) VALUES('oauth:old',unixepoch()+3600,'')").run();
+  const v9=readFileSync(root+"upgrade-v9.sql","utf8").split("\n").filter(l=>l.trim()&&!l.startsWith("--")).join("\n");
+  await db.exec(v9); await db.exec(v9);
+  assert.equal(await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='dash_sessions'").first(),null);
+  assert.equal(await db.prepare("SELECT k FROM transient WHERE k='oauth:old'").first(),null);
   assert.equal(
     (await db.prepare("SELECT seq FROM settings WHERE g='legacy'").first()).seq,
     77,
@@ -268,7 +274,9 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 24);
+  assert.equal(commands.length, 23);
+  assert.equal(globalCommands.length,23);
+  assert.ok([...commands,...globalCommands].every(c=>c.name!=="dashboard"));
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -1192,30 +1200,14 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     assert.match((await run("rate-limit",{channel:"feed","reset-channel":true})).content,/8s/);
     await db.exec("DELETE FROM server_limits");
   });
-  await t.test("OAuth dashboard: single-use state, CSRF, server isolation, live revoked permissions",async()=>{
-    const login=await mf.dispatchFetch(base+"/oauth/login",{redirect:"manual"});
-    assert.equal(login.status,303);
-    const state=new URL(login.headers.get("location")).searchParams.get("state");
-    const cookie="bbc_oauth="+state;
-    const callback=await mf.dispatchFetch(base+"/oauth/callback?code=mock&state="+state,{headers:{cookie},redirect:"manual"});
-    assert.equal(callback.status,303);
-    const session=callback.headers.get("set-cookie").match(/bbc_session=([a-f0-9]{64})/)[0];
-    assert.equal((await mf.dispatchFetch(base+"/oauth/callback?code=mock&state="+state,{headers:{cookie},redirect:"manual"})).status,200);
-    const dash=await mf.dispatchFetch(base+"/dashboard?guild=guild",{headers:{cookie:session}});
-    assert.equal(dash.status,200);
-    const html=await dash.text();
-    assert.match(html,/Test Server/);
-    assert.match(html,/Rate limits/);
-    const csrf=html.match(/name="csrf" value="([a-f0-9]{64})"/)[1];
-    const post=(extra={})=>mf.dispatchFetch(base+"/dashboard",{method:"POST",headers:{cookie:session,origin:base,"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({csrf,guild:"guild",action:"rates",seconds:"9","per-minute":"30",...extra}),redirect:"manual"});
-    assert.equal((await post({csrf:"wrong"})).status,403);
-    assert.equal((await post({guild:"outsider"})).status,403);
-    assert.equal((await post()).status,200);
-    assert.deepEqual(await db.prepare("SELECT seconds,per_minute FROM rate_config WHERE g='guild'").first(),{seconds:9,per_minute:30});
-    revoked=true;
-    assert.equal((await post()).status,403);
-    assert.equal((await mf.dispatchFetch(base+"/dashboard?guild=guild",{headers:{cookie:session}})).status,403);
-    revoked=false;
+  await t.test("retired dashboard and OAuth endpoints are inaccessible",async()=>{
+    for(const path of ["/dashboard","/oauth/login","/oauth/callback"]){
+      for(const method of ["GET","POST"]){
+        assert.equal((await mf.dispatchFetch(base+path,{method,redirect:"manual"})).status,404);
+      }
+    }
+    assert.equal((await mf.dispatchFetch(base+"/")).status,200);
+    assert.equal((await mf.dispatchFetch(base+"/interactions",{method:"POST",body:"{}"})).status,401);
   });
 });
 
