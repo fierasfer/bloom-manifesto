@@ -23,9 +23,22 @@ The deployed Worker needs these bindings in Cloudflare **Settings → Variables 
 | INTERACTIONS_URL | HTTPS URL ending in /interactions |
 | DB | D1 binding configured separately under Bindings |
 
-The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers nineteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
+The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers twenty-four guild and global server-installed commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
 
 The Worker verifies signatures and timestamps and rejects duplicate action IDs. Confirmation tickets are single-use and valid for 60 seconds. D1 stores encrypted authors with a 30-day access cutoff and scheduled cleanup. Ordinary SQL updates and deletes of audit entries are blocked by triggers. Account administrators with database and deployment control remain trusted. Do not log request bodies or webhook URLs.
+
+### Discord admin dashboard (v8)
+
+- Open https://bloombot.notagai.com/dashboard or use /dashboard in Discord.
+- In the Discord Developer Portal, select the application, open OAuth2, and add the exact redirect URI `https://bloombot.notagai.com/oauth/callback`.
+- Set the OAuth2 **client secret** as a Cloudflare Worker secret named `DISCORD_CLIENT_SECRET` (not the Discord bot token). Do not put it in the repository, logs or chat.
+- Sign in with Discord. Only the server owner and members with Administrator or Manage Server can edit settings for configured servers. Discord permissions are checked again on each request; sessions expire after one hour. The dashboard never exposes confessor identities.
+- /edit number:… opens an author's existing confession or reply for editing within 30 days; polls cannot be edited. Edited posts retain their original message and number.
+- /react number:… reaction:… or the anonymous reaction menu lets each member choose one of three reactions or remove it. Only aggregate counts appear; keyed voter records expire after 30 days.
+- /approval enabled:true creates a separate private approval channel (requires Manage Channels), or select an existing private channel. Defaults to off. New posts, replies, polls, and edits require a moderator decision when enabled. Pending requests expire after 72 hours. Turn approval off with /approval enabled:false; existing requests are not automatically published.
+- /rate-limit seconds:5 per-minute:20 sets the separate member/channel cooldown and server-wide submission cap. Channel overrides use /rate-limit channel:… seconds:… or reset-channel:true. Fixed 60-second server windows count submissions and edits including queued requests; reactions and poll votes have separate caps. These limits mitigate abuse, not all botting or DDoS.
+
+The Cloudflare Worker is managed hosting; it does not require your laptop or a local process to stay on.
 
 ### Worker development
 
@@ -33,7 +46,7 @@ Use Node 24. Run `npm ci --prefix worker` and `npm test --prefix worker` to exer
 
 ### Worker features and setup
 
-Existing feeds, counters, encrypted identities, reports and audit records are preserved. Before upgrading an existing D1 database, apply [worker/upgrade-v5.sql](worker/upgrade-v5.sql) (additive and safe to repeat). For v6, also apply [worker/upgrade-v6.sql](worker/upgrade-v6.sql), which adds private self-deletion, blocked-word configuration, panels, and polls. For a fresh database, use the full schema below. Keep the existing IDENTITY_KEY and all bindings.
+Existing feeds, counters, encrypted identities, reports and audit records are preserved. Before upgrading an existing D1 database, apply [worker/upgrade-v5.sql](worker/upgrade-v5.sql) (additive and safe to repeat). For v6, also apply [worker/upgrade-v6.sql](worker/upgrade-v6.sql), which adds private self-deletion, blocked-word configuration, panels, and polls. For v8, also apply [worker/upgrade-v8.sql](worker/upgrade-v8.sql). For a fresh database, use the full schema below. Keep the existing IDENTITY_KEY and all bindings.
 
 | Command | Use |
 |---|---|

@@ -13,6 +13,7 @@ const verify_key = publicKey
   .toString("hex");
 const env = {
   DISCORD_TOKEN: "mock",
+  DISCORD_CLIENT_SECRET: "mock-secret",
   IDENTITY_KEY: randomBytes(32).toString("hex"),
   APPLICATION_ID: "bot",
   GUILD_ID: "guild",
@@ -34,8 +35,12 @@ const publicThreads = new Map();
 const replyBodies = [];
 const liveMessages = new Map();
 let panelSeq = 0;
+let approvalChannel;
 async function discord(req) {
   const path = new URL(req.url).pathname.slice("/api/v10".length);
+  if (path === "/oauth2/token") return Response.json({access_token:"mock-oauth"});
+  if (path === "/users/@me") return Response.json({id:"dashadmin",username:"Dash Admin"});
+  if (path === "/users/@me/guilds") return Response.json([{id:"guild",name:"Test Server",permissions:"32"},{id:"outsider",name:"Other",permissions:"0"}]);
   const body = req.method === "DELETE" ? {} : req.body ? await req.json() : {};
   if (path.startsWith("/webhooks/")) {
     reply = body;
@@ -49,17 +54,32 @@ async function discord(req) {
     if (req.method === "PUT") commands = body;
     return Response.json(commands);
   }
+  if (path === "/guilds/guild/channels") {
+    if(req.method==="POST") {
+      approvalChannel={...body,id:"approval",guild_id:"guild"};
+      return Response.json(approvalChannel);
+    }
+    return Response.json([{id:"feed",type:0,name:"feed"},{id:"feed2",type:0,name:"feed2"},{id:"inbox",type:0,name:"logs"},...(approvalChannel?[approvalChannel]:[])]);
+  }
+  if (path === "/channels/approval") return Response.json(approvalChannel);
+  if (path === "/channels/approval/messages" && req.method==="POST") {
+    const id="approval"+ ++postSeq;
+    const m={...body,id,channel_id:"approval",author:{id:"bot"}};
+    liveMessages.set(path+"/"+id,m);
+    return Response.json(m);
+  }
   if (path === "/guilds/guild") return Response.json({ owner_id: "owner" });
   if (path.endsWith("/roles"))
     return Response.json([
       { id: "guild", permissions: "84992" },
       { id: "mods", permissions: "0" },
+      { id: "admins", permissions: "32", name:"Admins" },
     ]);
   if (path.startsWith("/guilds/guild/members/")) {
     let id = path.split("/").pop();
     return Response.json({
       user: { id },
-      roles: id === "bot" || revoked ? [] : ["mods"],
+      roles: id === "bot" || revoked ? [] : id === "dashadmin" ? ["mods","admins"] : ["mods"],
     });
   }
   if (path === "/users/@me/channels") return Response.json({ id: "dm" });
@@ -199,7 +219,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
             contents:
               "import w from './index.mjs'; export default {fetch:(r,e,c)=>new URL(r.url).pathname==='/cron'?w.scheduled(null,e).then(()=>new Response('ok')):w.fetch(r,e,c)}",
           },
-          ...["index.mjs", "forms.mjs"].map((name) => ({
+          ...["index.mjs", "forms.mjs", "dashboard.mjs"].map((name) => ({
             type: "ESModule",
             path: root + name,
           })),
@@ -238,6 +258,8 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     .trim();
   await db.exec(v6);
   await db.exec(v6);
+  const v8=readFileSync(root+"upgrade-v8.sql","utf8").split("\n").filter(l=>l.trim()&&!l.startsWith("--")).join("\n");
+  await db.exec(v8); await db.exec(v8);
   assert.equal(
     (await db.prepare("SELECT seq FROM settings WHERE g='legacy'").first()).seq,
     77,
@@ -246,7 +268,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 19);
+  assert.equal(commands.length, 24);
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -1117,6 +1139,84 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       );
     },
   );
+  const v8Submit=(value,feed="feed")=>({type:5,data:{custom_id:"confess:"+feed,components:[{component:{custom_id:"category",values:["Hockey"]}},{component:{custom_id:"body",value}}]}});
+  const latest=()=>db.prepare("SELECT n,msg,feed FROM posts WHERE g='guild' AND msg IS NOT NULL ORDER BY n DESC LIMIT 1").first();
+  const editSubmit=(n,value)=>({type:5,data:{custom_id:"edit:"+n,components:[{component:{custom_id:"body",value}}]}});
+  await t.test("author edits and anonymous reactions preserve the post number",async()=>{
+    await db.exec("DELETE FROM server_limits");
+    assert.match((await run("",{},"new-author",v8Submit("Original v8 text"))).content,/Posted/);
+    const row=await latest();
+    assert.match((await run("edit",{number:row.n},"intruder")).content,/only edit your own/);
+    const modal=await run("edit",{number:row.n},"new-author");
+    assert.equal(modal.components[0].component.value,"Original v8 text");
+    await db.exec("DELETE FROM transient WHERE length(k)=64");
+    const edited=await run("",{},"new-author",editSubmit(row.n,"Updated v8 body"));
+    assert.match(edited.content,/Edited post/);
+    let msg=liveMessages.get("/channels/"+row.feed+"/messages/"+row.msg);
+    assert.match(msg.components[0].components[0].content,/edited/);
+    assert.match(msg.components[0].components[2].content,/Updated v8 body/);
+    for(const user of ["reactor-one","reactor-two"])
+      assert.match((await run("react",{number:row.n,reaction:"heart"},user)).content,/recorded/);
+    msg=liveMessages.get("/channels/"+row.feed+"/messages/"+row.msg);
+    assert.match(JSON.stringify(msg),/❤️ 2/);
+    const voters=(await db.prepare("SELECT voter FROM post_reactions WHERE g='guild' AND n=?").bind(row.n).all()).results;
+    assert.equal(voters.length,2);
+    assert.ok(voters.every(v=>/^[a-f0-9]{64}$/.test(v.voter)));
+    assert.ok(!JSON.stringify(msg).includes("reactor-one"));
+    assert.equal((await latest()).n,row.n);
+  });
+  await t.test("optional private approval queue requires live moderator access",async()=>{
+    assert.match((await run("approval")).content,/off/);
+    assert.match((await run("approval",{enabled:true})).content,/enabled/);
+    const before=(await latest()).n;
+    assert.match((await run("",{},"queued-author",v8Submit("Queued private text"))).content,/Submitted privately/);
+    assert.equal((await latest()).n,before);
+    const queue=await db.prepare("SELECT * FROM approval_queue WHERE g='guild' AND state='pending'").first();
+    assert.ok(queue.payload && !queue.payload.includes("queued-author")&&!queue.payload.includes("Queued private text"));
+    const msg=liveMessages.get("/channels/approval/messages/"+queue.msg);
+    assert.ok(!JSON.stringify(msg).includes("queued-author"));
+    const click={type:3,data:{custom_id:"approve:"+queue.id},channel_id:"approval",message:{id:queue.msg,author:{id:"bot"}}};
+    assert.match((await run("",{},"author",click)).content,/Moderator role required/);
+    assert.match((await run("",{},"mod",click)).content,/Approved and posted/);
+    assert.equal((await latest()).n,before+1);
+    assert.equal((await db.prepare("SELECT payload FROM approval_queue WHERE id=?").bind(queue.id).first()).payload,null);
+    assert.match((await run("approval",{enabled:false})).content,/disabled/);
+  });
+  await t.test("server cap is shared across users and feeds; per-channel overrides",async()=>{
+    await db.exec("DELETE FROM server_limits");
+    assert.match((await run("rate-limit",{seconds:8,"per-minute":2})).content,/8s.*2 submissions/);
+    assert.match((await run("rate-limit",{seconds:12,channel:"feed"})).content,/12s/);
+    assert.match((await run("",{},"cap-one",v8Submit("Cap one text"))).content,/Posted/);
+    assert.match((await run("",{},"cap-two",v8Submit("Cap two text","feed2"))).content,/Posted/);
+    assert.match((await run("",{},"cap-three",v8Submit("Cap three text"))).content,/server has reached/);
+    assert.match((await run("rate-limit",{channel:"feed","reset-channel":true})).content,/8s/);
+    await db.exec("DELETE FROM server_limits");
+  });
+  await t.test("OAuth dashboard: single-use state, CSRF, server isolation, live revoked permissions",async()=>{
+    const login=await mf.dispatchFetch(base+"/oauth/login",{redirect:"manual"});
+    assert.equal(login.status,303);
+    const state=new URL(login.headers.get("location")).searchParams.get("state");
+    const cookie="bbc_oauth="+state;
+    const callback=await mf.dispatchFetch(base+"/oauth/callback?code=mock&state="+state,{headers:{cookie},redirect:"manual"});
+    assert.equal(callback.status,303);
+    const session=callback.headers.get("set-cookie").match(/bbc_session=([a-f0-9]{64})/)[0];
+    assert.equal((await mf.dispatchFetch(base+"/oauth/callback?code=mock&state="+state,{headers:{cookie},redirect:"manual"})).status,200);
+    const dash=await mf.dispatchFetch(base+"/dashboard?guild=guild",{headers:{cookie:session}});
+    assert.equal(dash.status,200);
+    const html=await dash.text();
+    assert.match(html,/Test Server/);
+    assert.match(html,/Rate limits/);
+    const csrf=html.match(/name="csrf" value="([a-f0-9]{64})"/)[1];
+    const post=(extra={})=>mf.dispatchFetch(base+"/dashboard",{method:"POST",headers:{cookie:session,origin:base,"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({csrf,guild:"guild",action:"rates",seconds:"9","per-minute":"30",...extra}),redirect:"manual"});
+    assert.equal((await post({csrf:"wrong"})).status,403);
+    assert.equal((await post({guild:"outsider"})).status,403);
+    assert.equal((await post()).status,200);
+    assert.deepEqual(await db.prepare("SELECT seconds,per_minute FROM rate_config WHERE g='guild'").first(),{seconds:9,per_minute:30});
+    revoked=true;
+    assert.equal((await post()).status,403);
+    assert.equal((await mf.dispatchFetch(base+"/dashboard?guild=guild",{headers:{cookie:session}})).status,403);
+    revoked=false;
+  });
 });
 
 import { validate } from "./index.mjs";

@@ -1,3 +1,4 @@
+import { dashboard } from "./dashboard.mjs";
 import { commands, form, reasons, outcomes } from "./forms.mjs";
 const enc = new TextEncoder(),
   text = (s) => enc.encode(s);
@@ -7,7 +8,7 @@ const hex = (b) =>
   );
 const bytes = (s) => Uint8Array.from(s.match(/../g), (v) => parseInt(v, 16));
 const privacy =
-  "Confessions, replies and polls are public. /self-delete lets authors remove their own posts while their identity link remains verifiable (30 days). Polls use keyed voter identifiers, not public voter names; voters can change their vote until closing, when only totals remain. The bot encrypts your ID for 30 days or until redaction. Moderators must announce a check in the original public channel or thread before receiving your ID. /audit lists attempts. Server managers configure moderator access; operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
+  "Confessions, replies and polls are public after publication. If approval is enabled, moderators see submissions privately before publishing; pending author IDs are encrypted. Anonymous reactions use keyed member identifiers and show only aggregate counts. /edit is available for your own confession or reply during the 30-day author-link period. /self-delete lets authors remove their own posts while their identity link remains verifiable (30 days). Polls use keyed voter identifiers, not public voter names; voters can change their vote until closing, when only totals remain. The bot encrypts your ID for 30 days or until redaction. Moderators must announce a check in the original public channel or thread before receiving your ID. /audit lists attempts. Server managers configure moderator access; operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
 class Notice extends Error {}
 function explain(err) {
   if (err instanceof Notice) return err.message;
@@ -79,13 +80,19 @@ export async function maintain(e) {
     ),
   ]);
   await closePolls(e);
+  await closeReactions(e);
+  await cleanApproval(e);
+  await e.DB.batch([
+    sql(e, "DELETE FROM server_limits WHERE expires<=unixepoch()"),
+    sql(e, "DELETE FROM dash_sessions WHERE expires<=unixepoch()"),
+  ]);
   await sql(
     e,
     "DELETE FROM self_delete_claims WHERE expires<=unixepoch()",
   ).run();
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
   await maintainPanels(e);
-  const key = e.GUILD_ID + ":7";
+  const key = e.GUILD_ID + ":8";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -129,6 +136,13 @@ export async function maintain(e) {
     result.length === commands.length,
     "Discord returned an incomplete command list. Review the server command registration.",
   );
+  // Make the same commands available to newly installed servers, while
+  // retaining the fast guild-specific registration for the test server.
+  const globalPath = "/applications/" + app.id + "/commands";
+  const currentGlobal = await api(e, globalPath);
+  check(currentGlobal.every(c => c.type === 1 && names.has(c.name)), "Unrelated global commands present. Global registration paused.");
+  const globalResult = await api(e, globalPath, "PUT", commands.map(c => ({...c, integration_types:[0], contexts:[0]})));
+  check(globalResult.length === commands.length, "Discord returned an incomplete global command list.");
   await sql(e, "UPDATE app SET registered=? WHERE app=?", key, app.id).run();
 }
 async function verify(req, e, body) {
@@ -199,7 +213,7 @@ async function reserve(e, k, ttl, v = "") {
     ttl,
   );
 }
-async function cooldown(e, g, user, action, channelId) {
+async function cooldown(e, g, user, action, channelId, overrideId = channelId) {
   const publishing = action === "publish";
   if (publishing)
     check(channelId, "Could not identify the confession channel.");
@@ -214,7 +228,12 @@ async function cooldown(e, g, user, action, channelId) {
       ),
     ),
   );
-  if (!(await reserve(e, k, publishing ? 5 : 30))) {
+  const duration = publishing
+    ? await channelCooldown(e, g, overrideId, await rateConfig(e, g))
+    : action === "react"
+      ? 2
+      : 30;
+  if (!(await reserve(e, k, duration))) {
     const row = await one(
       e,
       "SELECT expires-unixepoch() AS seconds FROM transient WHERE k=?",
@@ -228,6 +247,7 @@ async function cooldown(e, g, user, action, channelId) {
           publish: "posting another confession or reply in this channel.",
           report: "sending another report.",
           check: "checking another identity.",
+          react: "changing another reaction.",
         }[action],
     );
   }
@@ -604,6 +624,18 @@ const normalizedWords = (value) =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()
     .replace(/\s+/g, " ");
+function filterInput(value) {
+  const raw = String(value).trim(),
+    words =
+      raw.toLowerCase() === "off"
+        ? []
+        : [...new Set(raw.split("|").map(normalizedWords))];
+  check(
+    words.length <= 50 && words.every((w) => w.length > 0 && w.length <= 40),
+    "Enter up to 50 words or phrases (40 characters per entry) separated by |, or off.",
+  );
+  return words;
+}
 async function filterWords(e, g, parts) {
   const row = await one(e, "SELECT words FROM word_filters WHERE g=?", g);
   const blocked = JSON.parse(row?.words ?? "[]");
@@ -630,6 +662,7 @@ async function removePostData(e, g, n) {
     sql(e, "DELETE FROM self_delete_claims WHERE g=? AND n=?", g, n),
     sql(e, "DELETE FROM poll_votes WHERE g=? AND n=?", g, n),
     sql(e, "DELETE FROM polls WHERE g=? AND n=?", g, n),
+    sql(e, "DELETE FROM post_reactions WHERE g=? AND n=?", g, n),
   ]);
 }
 async function tagFor(e, purpose, values) {
@@ -641,6 +674,688 @@ async function tagFor(e, purpose, values) {
     ),
   );
 }
+async function rateConfig(e, g) {
+  const row = await one(
+    e,
+    "SELECT seconds,per_minute FROM rate_config WHERE g=?",
+    g,
+  );
+  return row ?? { seconds: 5, per_minute: 20 };
+}
+async function channelCooldown(e, g, id, base) {
+  const override = await one(
+    e,
+    "SELECT seconds FROM channel_rates WHERE g=? AND channel=?",
+    g,
+    id,
+  );
+  return override?.seconds ?? base.seconds;
+}
+async function serverCap(e, g, bucket, cap, window = 60) {
+  const row = await one(
+    e,
+    "INSERT INTO server_limits(g,bucket,used,expires) VALUES(?,?,1,unixepoch()+?) ON CONFLICT(g,bucket) DO UPDATE SET used=CASE WHEN expires<=unixepoch() THEN 1 ELSE used+1 END,expires=CASE WHEN expires<=unixepoch() THEN excluded.expires ELSE expires END WHERE expires<=unixepoch() OR used<? RETURNING used",
+    g,
+    bucket,
+    window,
+    cap,
+  );
+  check(
+    row,
+    "This server has reached its " +
+      (bucket === "publish" ? "submission" : "activity") +
+      " limit. Please try again in a minute.",
+  );
+}
+async function setRates(e, g, cfg, options) {
+  const {
+    seconds,
+    channel: id,
+    ["per-minute"]: perMinute,
+    ["reset-channel"]: reset,
+  } = options;
+  if (id)
+    check(await isFeed(e, g, cfg, id), "Choose a configured confession feed.");
+  if (seconds !== undefined)
+    check(
+      Number.isInteger(seconds) && seconds >= 1 && seconds <= 600,
+      "Choose a cooldown from 1 to 600 seconds.",
+    );
+  if (perMinute !== undefined)
+    check(
+      Number.isInteger(perMinute) && perMinute >= 1 && perMinute <= 120,
+      "Choose 1 to 120 submissions per minute.",
+    );
+  if (reset) check(id, "Select a channel to reset its override.");
+  if (id && reset)
+    await sql(
+      e,
+      "DELETE FROM channel_rates WHERE g=? AND channel=?",
+      g,
+      id,
+    ).run();
+  else if (id && seconds !== undefined)
+    await sql(
+      e,
+      "INSERT INTO channel_rates(g,channel,seconds) VALUES(?,?,?) ON CONFLICT(g,channel) DO UPDATE SET seconds=excluded.seconds",
+      g,
+      id,
+      seconds,
+    ).run();
+  if ((!id && seconds !== undefined) || perMinute !== undefined) {
+    const old = await rateConfig(e, g);
+    await sql(
+      e,
+      "INSERT INTO rate_config(g,seconds,per_minute) VALUES(?,?,?) ON CONFLICT(g) DO UPDATE SET seconds=excluded.seconds,per_minute=excluded.per_minute",
+      g,
+      id ? old.seconds : (seconds ?? old.seconds),
+      perMinute ?? old.per_minute,
+    ).run();
+  }
+  const config = await rateConfig(e, g);
+  const { results } = await sql(
+    e,
+    "SELECT channel,seconds FROM channel_rates WHERE g=? ORDER BY channel",
+    g,
+  ).all();
+  return privateData(
+    "Default: " +
+      config.seconds +
+      "s per member per destination channel. Server cap: " +
+      config.per_minute +
+      " submissions/minute." +
+      (results.length
+        ? "\nOverrides: " +
+          results
+            .map((r) => "<#" + r.channel + "> " + r.seconds + "s")
+            .join(", ")
+        : ""),
+  );
+}
+const approvalConfig = (e, g) =>
+  one(e, "SELECT enabled,channel FROM approval_config WHERE g=?", g);
+async function setApproval(e, g, cfg, enabled, selected) {
+  const prev = await approvalConfig(e, g);
+  if (enabled === undefined && !selected)
+    return privateData(
+      prev?.enabled
+        ? "Approval is enabled in <#" + prev.channel + ">."
+        : "Approval is off.",
+    );
+  const on = enabled ?? !!prev?.enabled;
+  let id = selected ?? prev?.channel ?? null;
+  if (on && !id) {
+    try {
+      const overwrites = [
+        { id: g, type: 0, deny: String(V), allow: "0" },
+        { id: e.APPLICATION_ID, type: 1, deny: "0", allow: String(BOT) },
+      ];
+      if (cfg.role !== "owner")
+        overwrites.push({
+          id: cfg.role,
+          type: 0,
+          deny: "0",
+          allow: String(V | H | 2048n),
+        });
+      const c = await api(e, "/guilds/" + g + "/channels", "POST", {
+        name: "confession-approvals",
+        type: 0,
+        permission_overwrites: overwrites,
+      });
+      check(c?.id, "Discord did not create an approval channel.");
+      id = c.id;
+    } catch (err) {
+      if (err.status === 403)
+        throw new Notice(
+          "BBC needs Manage Channels to create the approval channel. Alternatively create a private text channel and select it in /approval.",
+        );
+      throw err;
+    }
+  }
+  if (id && (on || selected)) {
+    check(
+      id !== cfg.inbox && !(await isFeed(e, g, cfg, id)),
+      "Use a separate private approval channel, not a confession feed or logs.",
+    );
+    await channel(e, g, id, cfg.role);
+  }
+  check(!on || id, "Select a private approval channel.");
+  if (prev?.channel && id !== prev.channel) {
+    const outstanding = await one(
+      e,
+      "SELECT 1 AS pending FROM approval_queue WHERE g=? AND state IN ('pending','processing') AND expires>unixepoch() LIMIT 1",
+      g,
+    );
+    check(
+      !outstanding,
+      "Resolve or let existing approval requests expire before switching approval channels.",
+    );
+  }
+  await sql(
+    e,
+    "INSERT INTO approval_config(g,enabled,channel) VALUES(?,?,?) ON CONFLICT(g) DO UPDATE SET enabled=excluded.enabled,channel=excluded.channel",
+    g,
+    on ? 1 : 0,
+    id,
+  ).run();
+  return privateData(
+    on
+      ? "Approval enabled in <#" + id + ">. New posts and edits require review."
+      : "Approval disabled. Existing requests remain queued for review; they are not published automatically.",
+  );
+}
+async function moderator(e, g, u, cfg, roles) {
+  if (cfg.role === "owner") {
+    const server = await api(e, "/guilds/" + g);
+    check(
+      server.owner_id === u,
+      "Server owner required. No moderator role is configured.",
+    );
+  } else {
+    check(
+      cfg.role !== g && Array.isArray(roles) && roles.includes(cfg.role),
+      "Moderator role required. You need <@&" + cfg.role + ">.",
+    );
+    const member = await api(e, "/guilds/" + g + "/members/" + u);
+    check(
+      Array.isArray(member.roles) && member.roles.includes(cfg.role),
+      "Your moderator access changed during this request. Restart the command.",
+    );
+  }
+  check(
+    (await settings(e, g)).role === cfg.role,
+    "Your moderator access changed during this request. Restart the command.",
+  );
+}
+async function ownedPost(e, g, u, n) {
+  check(Number.isSafeInteger(n) && n > 0, "Enter your post number.");
+  const p = await getPost(e, g, n);
+  check(
+    p?.secret && p.expires > Math.floor(Date.now() / 1000),
+    "You can only edit your own post during its 30-day author-link period.",
+  );
+  const author = await crypt(e, g + ":" + n + ":" + p.feed, p.secret, true);
+  check(
+    author === u,
+    "You can only edit your own post during its 30-day author-link period.",
+  );
+  check(
+    !(await one(e, "SELECT 1 AS poll FROM polls WHERE g=? AND n=?", g, n)),
+    "Poll questions and choices cannot be edited after posting.",
+  );
+  return p;
+}
+const reactionOptions = { heart: "❤️", like: "👍", support: "🤝" };
+function reactionMenu(n) {
+  return {
+    type: 1,
+    components: [
+      {
+        type: 3,
+        custom_id: "react:" + n,
+        placeholder: "React anonymously",
+        min_values: 1,
+        max_values: 1,
+        options: [
+          { label: "Heart", value: "heart", emoji: { name: "❤️" } },
+          { label: "Like", value: "like", emoji: { name: "👍" } },
+          { label: "Support", value: "support", emoji: { name: "🤝" } },
+          { label: "Remove my reaction", value: "remove" },
+        ],
+      },
+    ],
+  };
+}
+function postComponents(msg, n) {
+  check(
+    msg?.author?.id && msg.components?.[0]?.type === 17,
+    "This post no longer matches a supported confession card.",
+  );
+  const list = structuredClone(msg.components);
+  const card = list[0].components;
+  check(
+    card[0]?.type === 10 &&
+      card[0].content?.includes("#" + n) &&
+      card[2]?.type === 10,
+    "Could not verify the original post card.",
+  );
+  return { list, card };
+}
+async function leasePost(e, g, n, fn) {
+  const key = "post-lock:" + g + ":" + n,
+    token = crypto.randomUUID();
+  check(
+    await reserve(e, key, 60, token),
+    "Someone is updating this post. Try again in a moment.",
+  );
+  try {
+    return await fn();
+  } finally {
+    await sql(e, "DELETE FROM transient WHERE k=? AND v=?", key, token).run();
+  }
+}
+async function editPost(e, g, u, n, body) {
+  return leasePost(e, g, n, async () => {
+    const p = await ownedPost(e, g, u, n);
+    await checkPostChannel(e, g, p, true);
+    await filterWords(e, g, [body]);
+    const msg = await api(e, messages(p.feed) + "/" + p.msg);
+    check(
+      msg.author?.id === e.APPLICATION_ID,
+      "The original message is not owned by Better Confessions.",
+    );
+    const { list, card } = postComponents(msg, n),
+      pref = await prefs(e, g);
+    card[2].content =
+      pref.style !== "plain" && body.length <= 160 && !body.includes("\n")
+        ? "## " + body
+        : body;
+    if (!card[0].content.endsWith(" · edited")) card[0].content += " · edited";
+    await ownedPost(e, g, u, n);
+    await api(e, messages(p.feed) + "/" + p.msg, "PATCH", {
+      components: list,
+      allowed_mentions: mute,
+    });
+    return { n, feed: p.feed };
+  });
+}
+async function reactionAction(e, g, u, n, kind, i = null) {
+  check(
+    Number.isSafeInteger(n) &&
+      n > 0 &&
+      ["heart", "like", "support", "remove"].includes(kind),
+    "Choose a reaction.",
+  );
+  const p = await getPost(e, g, n);
+  check(p, "This post is unavailable.");
+  await checkPostChannel(e, g, p);
+  if (i)
+    check(
+      i.message?.author?.id === e.APPLICATION_ID &&
+        p.msg === i.message.id &&
+        p.feed === i.channel_id,
+      "This reaction control no longer matches the original post.",
+    );
+  check(
+    p.expires > Math.floor(Date.now() / 1000),
+    "Anonymous reactions are closed on this older post.",
+  );
+  await cooldown(e, g, u, "react");
+  await serverCap(e, g, "reaction", 120);
+  return leasePost(e, g, n, async () => {
+    const current = await getPost(e, g, n);
+    check(current?.msg === p.msg, "This post was removed.");
+    const msg = await api(e, messages(p.feed) + "/" + p.msg);
+    check(
+      msg.author?.id === e.APPLICATION_ID,
+      "The original message is not owned by Better Confessions.",
+    );
+    const { list, card } = postComponents(msg, n),
+      voter = await tagFor(e, "reaction-voter", [g, n, u]);
+    if (kind === "remove")
+      await sql(
+        e,
+        "DELETE FROM post_reactions WHERE g=? AND n=? AND voter=?",
+        g,
+        n,
+        voter,
+      ).run();
+    else
+      await sql(
+        e,
+        "INSERT INTO post_reactions(g,n,voter,kind) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM posts WHERE g=? AND n=? AND msg IS NOT NULL AND expires>unixepoch()) ON CONFLICT(g,n,voter) DO UPDATE SET kind=excluded.kind",
+        g,
+        n,
+        voter,
+        kind,
+        g,
+        n,
+      ).run();
+    const { results } = await sql(
+      e,
+      "SELECT kind,COUNT(*) AS total FROM post_reactions WHERE g=? AND n=? GROUP BY kind",
+      g,
+      n,
+    ).all();
+    const totals = Object.fromEntries(
+      Object.keys(reactionOptions).map((k) => [
+        k,
+        results.find((r) => r.kind === k)?.total ?? 0,
+      ]),
+    );
+    // Keep the select separate from Report/Reply; update a single aggregate text display.
+    const marker = "**Anonymous reactions:**";
+    const idx = card.findIndex(
+      (c) => c.type === 10 && c.content?.startsWith(marker),
+    );
+    const txt = {
+      type: 10,
+      content:
+        marker +
+        " " +
+        Object.keys(reactionOptions)
+          .map((k) => reactionOptions[k] + " " + totals[k])
+          .join("   "),
+    };
+    if (idx >= 0) card[idx] = txt;
+    else card.splice(card.length - 1, 0, txt);
+    if (
+      !card.some(
+        (c) =>
+          c.type === 1 &&
+          c.components?.some((b) => b.custom_id === "react:" + n),
+      )
+    )
+      card.splice(card.length - 1, 0, reactionMenu(n));
+    await api(e, messages(p.feed) + "/" + p.msg, "PATCH", {
+      components: list,
+      allowed_mentions: mute,
+    });
+    return privateData(
+      kind === "remove"
+        ? "Your anonymous reaction was removed."
+        : "Your anonymous reaction was recorded.",
+    );
+  });
+}
+async function closeReactions(e) {
+  // Keep aggregate display on Discord; erase pseudonymous voter keys after 30 days.
+  await sql(
+    e,
+    "DELETE FROM post_reactions WHERE EXISTS(SELECT 1 FROM posts p WHERE p.g=post_reactions.g AND p.n=post_reactions.n AND (p.expires<=unixepoch() OR p.msg IS NULL))",
+  ).run();
+}
+async function publishPost(e, g, u, payload) {
+  const { body, category, poll, rootN } = payload;
+  const cfg = await settings(e, g),
+    pref = await prefs(e, g);
+  await filterWords(e, g, poll ? [body, ...poll.choices] : [body]);
+  let feed = payload.feed;
+  const root = rootN ? await getPost(e, g, rootN) : null;
+  if (rootN)
+    check(
+      root?.msg && root.feed === feed,
+      "The original confession was removed.",
+    );
+  check(
+    await isFeed(e, g, cfg, feed),
+    "The confession feed is no longer enabled.",
+  );
+  if (!root) {
+    check(
+      pref.categories.length
+        ? pref.categories.includes(category)
+        : category === null,
+      "Categories changed. Submit a new confession.",
+    );
+    await channel(e, g, feed);
+  } else feed = await replyThread(e, g, root);
+  const row = await one(
+    e,
+    "UPDATE settings SET seq=seq+1 WHERE g=? AND (feed=? OR EXISTS(SELECT 1 FROM extra_feeds WHERE g=? AND feed=?)) AND seq<2147483647 RETURNING seq",
+    g,
+    payload.feed,
+    g,
+    payload.feed,
+  );
+  check(row, "The feed changed or the number limit was reached.");
+  const n = row.seq,
+    secret = await crypt(e, `${g}:${n}:${feed}`, u);
+  const expires = poll
+    ? Math.floor(Date.now() / 1000) + poll.hours * 3600
+    : null;
+  const card = poll
+    ? pollCard(n, body, poll.choices, expires, pref, category)
+    : confessionCard(n, body, pref, root?.n ?? null, category);
+  // Keep Report/Reply as the final action row and put one anonymous reaction menu above it.
+  card.components[0].components.splice(
+    card.components[0].components.length - 1,
+    0,
+    reactionMenu(n),
+  );
+  const msg = await send(e, feed, card);
+  try {
+    await e.DB.batch([
+      sql(
+        e,
+        "INSERT INTO posts(g,n,feed,msg,secret,expires) VALUES(?,?,?,?,?,unixepoch()+2592000)",
+        g,
+        n,
+        feed,
+        msg.id,
+        secret,
+      ),
+      sql(
+        e,
+        "INSERT INTO post_details(g,n,root_n,category) VALUES(?,?,?,?)",
+        g,
+        n,
+        root?.n ?? null,
+        category,
+      ),
+      sql(e, "INSERT INTO clean_controls(g,n) VALUES(?,?)", g, n),
+      ...(poll
+        ? [
+            sql(
+              e,
+              "INSERT INTO polls(g,n,question,choices,expires) VALUES(?,?,?,?,?)",
+              g,
+              n,
+              body,
+              JSON.stringify(poll.choices),
+              expires,
+            ),
+          ]
+        : []),
+    ]);
+  } catch (err) {
+    await removeDiscordPost(e, feed, msg.id).catch(() => {});
+    throw err;
+  }
+  if (!root) await refreshPanel(e, g, feed, true).catch(() => {});
+  return { n, feed };
+}
+function queuedCard(id, payload) {
+  const { body, poll, edit, rootN, feed, category } = payload;
+  const details =
+    (edit
+      ? "Edit #" + edit
+      : rootN
+        ? "Reply to #" + rootN
+        : poll
+          ? "Poll"
+          : "Confession") +
+    (category ? " · " + category : "") +
+    (feed ? " · <#" + feed + ">" : "");
+  return {
+    flags: 32768,
+    components: [
+      {
+        type: 17,
+        accent_color: 0x9899ce,
+        components: [
+          { type: 10, content: "### Pending approval · " + details },
+          { type: 14, divider: true, spacing: 1 },
+          {
+            type: 10,
+            content:
+              body +
+              (poll
+                ? "\n\n" +
+                  poll.choices.map((v, i) => i + 1 + ". " + v).join("\n")
+                : ""),
+          },
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                style: 3,
+                label: "Approve",
+                custom_id: "approve:" + id,
+              },
+              { type: 2, style: 4, label: "Reject", custom_id: "reject:" + id },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+async function queuePost(e, g, u, cfg, payload) {
+  const policy = await approvalConfig(e, g);
+  check(
+    policy?.enabled && policy.channel,
+    "Approval settings changed. Please submit again.",
+  );
+  const count = await one(
+    e,
+    "SELECT COUNT(*) AS count FROM approval_queue WHERE g=? AND state IN ('pending','processing') AND expires>unixepoch()",
+    g,
+  );
+  check(
+    count.count < 50,
+    "The server's approval queue is full. Try again after moderators review it.",
+  );
+  await channel(e, g, policy.channel, cfg.role);
+  const id = crypto.randomUUID();
+  const secret = await crypt(
+    e,
+    "approval:" + g + ":" + id,
+    JSON.stringify({ ...payload, author: u }),
+  );
+  await sql(
+    e,
+    "INSERT INTO approval_queue(g,id,channel,payload,expires) VALUES(?,?,?,?,unixepoch()+259200)",
+    g,
+    id,
+    policy.channel,
+    secret,
+  ).run();
+  let message;
+  try {
+    message = await send(e, policy.channel, queuedCard(id, payload));
+    check(message?.id, "Discord did not confirm the approval request.");
+    await sql(
+      e,
+      "UPDATE approval_queue SET msg=? WHERE g=? AND id=?",
+      message.id,
+      g,
+      id,
+    ).run();
+  } catch (err) {
+    if (message?.id)
+      await removeDiscordPost(e, policy.channel, message.id).catch(() => {});
+    await sql(e, "DELETE FROM approval_queue WHERE g=? AND id=?", g, id).run();
+    throw err;
+  }
+  return privateData(
+    "Submitted privately for moderator approval. Your identity is not shown in the approval queue.",
+  );
+}
+async function decideApproval(e, g, u, cfg, i) {
+  const [action, id] = i.data.custom_id.split(":");
+  const row = await one(
+    e,
+    "SELECT * FROM approval_queue WHERE g=? AND id=? AND state='pending' AND expires>unixepoch()",
+    g,
+    id,
+  );
+  check(
+    row &&
+      row.msg === i.message?.id &&
+      row.channel === i.channel_id &&
+      i.message?.author?.id === e.APPLICATION_ID,
+    "This approval request is no longer pending.",
+  );
+  await moderator(e, g, u, cfg, i.member.roles);
+  await channel(e, g, row.channel, cfg.role);
+  const claimed = await one(
+    e,
+    "UPDATE approval_queue SET state='processing' WHERE g=? AND id=? AND state='pending' AND expires>unixepoch() AND EXISTS(SELECT 1 FROM settings WHERE g=? AND role=?) RETURNING payload",
+    g,
+    id,
+    g,
+    cfg.role,
+  );
+  check(claimed, "Another moderator already reviewed this request.");
+  const payload = JSON.parse(
+    await crypt(e, "approval:" + g + ":" + id, claimed.payload, true),
+  );
+  let result = null,
+    state = "rejected";
+  try {
+    if (action === "approve") {
+      await moderator(e, g, u, cfg, i.member.roles);
+      result = payload.edit
+        ? await editPost(e, g, payload.author, payload.edit, payload.body)
+        : await publishPost(e, g, payload.author, payload);
+      state = "approved";
+    }
+  } catch (err) {
+    // Never automatically replay an uncertain publish; avoid duplicate posts.
+    await sql(
+      e,
+      "UPDATE approval_queue SET state='failed',payload=NULL,expires=unixepoch() WHERE g=? AND id=?",
+      g,
+      id,
+    ).run();
+    throw new Notice(
+      "Approval did not complete. The author may submit again. " + explain(err),
+    );
+  }
+  await sql(
+    e,
+    "UPDATE approval_queue SET state=?,payload=NULL,expires=unixepoch() WHERE g=? AND id=?",
+    state,
+    g,
+    id,
+  ).run();
+  await removeDiscordPost(e, row.channel, row.msg).catch(() => {});
+  return {
+    ...privateData(
+      state === "approved"
+        ? "Approved and " +
+            (payload.edit ? "edited" : "posted") +
+            " #" +
+            result.n +
+            "."
+        : "Rejected. The submission was not published.",
+    ),
+    dm: {
+      author: payload.author,
+      content:
+        state === "approved"
+          ? "Your submission was approved: post #" +
+            result.n +
+            " in server " +
+            g +
+            "."
+          : "Your submission in server " + g + " was rejected by a moderator.",
+    },
+  };
+}
+async function cleanApproval(e) {
+  await sql(
+    e,
+    "UPDATE approval_queue SET state='expired',payload=NULL WHERE expires<=unixepoch() AND payload IS NOT NULL",
+  ).run();
+  const { results } = await sql(
+    e,
+    "SELECT g,id,channel,msg FROM approval_queue WHERE expires<=unixepoch() ORDER BY expires LIMIT 3",
+  ).all();
+  for (const r of results)
+    try {
+      if (r.msg) await removeDiscordPost(e, r.channel, r.msg);
+      await sql(
+        e,
+        "DELETE FROM approval_queue WHERE g=? AND id=?",
+        r.g,
+        r.id,
+      ).run();
+    } catch {}
+}
+
 const PANEL_HEADING = "## Confess anonymously";
 function panelCard() {
   return {
@@ -963,6 +1678,7 @@ async function pollAction(e, g, u, i) {
         choices[choice] !== undefined,
       "Choose one of this poll's options.",
     );
+    await serverCap(e, g, "poll-vote", 180);
     const voter = await tagFor(e, "poll-voter", [g, n, u]);
     const result = await one(
       e,
@@ -1030,7 +1746,7 @@ const tutorialPages = {
     "**2. Reply** — Click Reply or use `/reply number:` to reply anonymously in the confession’s public thread.",
     "**3. Poll** — Use `/poll`, enter a question and 2–5 choices (one per line), and choose a duration. Vote using the poll menu; you can change your vote or check Results.",
     "**4. Report** — Click Report or run `/report` to flag a post privately. Do not share anyone’s private information.",
-    "**5. Delete your post** — Use `/self-delete number:` and confirm privately within 30 days.",
+    "**5. Edit or delete** — Use `/edit number:` or `/self-delete number:` for your own message within 30 days. Polls cannot be edited. Anonymous reactions are available from the reaction menu. When approval is enabled, submissions and edits will be reviewed first.",
     "**Privacy:** Posts and threads are public, but your account is not shown to readers. Moderators can check the author for 30 days only after a public identity-check notice. Operators with the keys and database may access stored IDs. Use `/privacy` for details and `/audit` for checks. Avoid sharing identifying details.",
   ].join("\n\n"),
   moderators: [
@@ -1038,6 +1754,7 @@ const tutorialPages = {
     "**Review reports** — `/reports status:open` shows your private queue. Use `/resolve report: outcome:` to close a report.",
     "**Remove harmful posts** — `/redact number:` deletes a post and erases the stored author link. For a Post removed resolution, redact before resolving.",
     "**Check an author** — Use `/reveal number: reason:` only when necessary, then confirm. BBC posts a public notice with your name and reason before revealing the ID privately. The check is logged in `/audit` and the author is notified when possible.",
+    "**Approval queue** — If enabled, use Approve or Reject on the private queue card. Author IDs are not shown.",
     "**Remember:** Author links expire after 30 days. Do not share identities or reports outside the moderation team. Access requires the configured moderator role, or the server owner if no role was set.",
   ].join("\n\n"),
   setup: [
@@ -1047,7 +1764,7 @@ const tutorialPages = {
     "**3. Manage feeds** — `/feeds action:add channel:` enables another channel (up to 10). Use `/panel` if the single Confess button needs refreshing.",
     "**4. Customize** — `/appearance` changes the post heading/color/style. `/categories values:`, `/word-filter values:` and `/reveal-reasons values:` accept entries separated by |. Use off for categories/filters, default for reveal reasons.",
     "**5. Test** — Try a harmless confession, reply, poll and private report using test accounts. Confirm that a non-moderator cannot check identities. Keep a private logs channel and review reports regularly.",
-    "Configuration requires Manage Server or Administrator.",
+    "**6. Dashboard** — Use `/dashboard` for Discord sign-in, feed settings, approval and rate limits. `/approval enabled:true` creates an optional private queue; `/rate-limit` configures cooldowns and the server cap. Configuration requires Manage Server or Administrator.",
   ].join("\n\n"),
 };
 function tutorialPage(topic = "members") {
@@ -1099,6 +1816,7 @@ export async function handle(e, i) {
   if (cmd === "setup") {
     requireManager(i);
     const { feed, logs: reports = null, moderators = "owner" } = options;
+    check(feed, "Choose a primary confession channel.");
     check(
       feed !== reports &&
         (!reports ||
@@ -1117,6 +1835,22 @@ export async function handle(e, i) {
         roles.some((r) => r.id === moderators && !r.managed && r.id !== g),
         "Select a custom moderator role instead of @everyone or a bot role. Leave moderators blank for owner-only access.",
       );
+    }
+    const approval = await approvalConfig(e, g);
+    if (approval?.channel) {
+      check(
+        feed !== approval.channel && reports !== approval.channel,
+        "Keep the approval channel separate from feeds and logs.",
+      );
+      if (
+        approval.enabled ||
+        (await one(
+          e,
+          "SELECT 1 AS pending FROM approval_queue WHERE g=? AND state IN ('pending','processing') AND expires>unixepoch() LIMIT 1",
+          g,
+        ))
+      )
+        await channel(e, g, approval.channel, moderators);
     }
     if (reports) await channel(e, g, reports, moderators);
     await sql(
@@ -1160,21 +1894,64 @@ export async function handle(e, i) {
     );
   }
   const cfg = await settings(e, g);
+  if (cmd === "dashboard")
+    return {
+      ...privateData(
+        "Open the server administration dashboard. Sign in with Discord; only server managers can change configuration.",
+      ),
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 5,
+              label: "Open dashboard",
+              url: new URL("/dashboard", e.INTERACTIONS_URL).href,
+            },
+          ],
+        },
+      ],
+    };
+  if (cmd === "rate-limit") {
+    requireManager(i);
+    return setRates(e, g, cfg, options);
+  }
+  if (cmd === "approval") {
+    requireManager(i);
+    return setApproval(e, g, cfg, options.enabled, options.channel);
+  }
+  if (i.type === 3 && /^(?:approve|reject):[0-9a-f-]{36}$/.test(d.custom_id))
+    return decideApproval(e, g, u, cfg, i);
+  if (cmd === "react" || (i.type === 3 && /^react:[0-9]+$/.test(d.custom_id)))
+    return reactionAction(
+      e,
+      g,
+      u,
+      cmd === "react" ? options.number : Number(d.custom_id.split(":")[1]),
+      cmd === "react" ? options.reaction : d.values?.[0],
+      cmd === "react" ? null : i,
+    );
+  if (i.type === 5 && /^edit:[0-9]+$/.test(d.custom_id)) {
+    const n = Number(d.custom_id.split(":")[1]),
+      post = await ownedPost(e, g, u, n),
+      body = safeBody(modalValue(d, "body"));
+    await filterWords(e, g, [body]);
+    const root = await rootPost(e, g, post);
+    await cooldown(e, g, u, "publish", post.feed, root?.feed ?? post.feed);
+    await serverCap(e, g, "publish", (await rateConfig(e, g)).per_minute);
+    await dedupe(e, g, u, body);
+    if ((await approvalConfig(e, g))?.enabled)
+      return queuePost(e, g, u, cfg, { edit: n, body });
+    await editPost(e, g, u, n, body);
+    return privateData("Edited post #" + n + ".");
+  }
   if (i.type === 3 && /^poll(?:vote|results):[0-9]+$/.test(d.custom_id))
     return pollAction(e, g, u, i);
   if (cmd === "word-filter") {
     requireManager(i);
     if (options.values !== undefined) {
-      const raw = String(options.values).trim();
-      const words =
-        raw.toLowerCase() === "off"
-          ? []
-          : [...new Set(raw.split("|").map(normalizedWords))];
-      check(
-        words.length <= 50 &&
-          words.every((w) => w.length > 0 && w.length <= 40),
-        "Enter up to 50 words or phrases (40 characters per entry) separated by |, or off.",
-      );
+      const words = filterInput(options.values);
       await sql(
         e,
         "INSERT INTO word_filters(g,words) VALUES(?,?) ON CONFLICT(g) DO UPDATE SET words=excluded.words",
@@ -1335,7 +2112,9 @@ export async function handle(e, i) {
         return privateData("Removed <#" + id + "> from confession feeds.");
       }
       check(
-        action === "add" && id !== cfg.inbox,
+        action === "add" &&
+          id !== cfg.inbox &&
+          id !== (await approvalConfig(e, g))?.channel,
         "Choose a public channel separate from logs.",
       );
       await channel(e, g, id);
@@ -1448,7 +2227,7 @@ export async function handle(e, i) {
           new Set(choices.map(normalizedWords)).size === choices.length,
         "Use a question up to 200 characters and two to five distinct choices up to 80 characters each.",
       );
-      poll = { choices, expires: Math.floor(Date.now() / 1000) + hours * 3600 };
+      poll = { choices, hours };
     }
     await filterWords(e, g, poll ? [body, ...poll.choices] : [body]);
     if (replyForm) {
@@ -1480,78 +2259,26 @@ export async function handle(e, i) {
         "Categories changed. Reopen /confess and choose a valid category.",
       );
     }
-    // A public thread has the same ID as its root message, so the
-    // cooldown is scoped to the actual destination even before thread creation.
-    await cooldown(e, g, u, "publish", root?.msg ?? feed);
+    // A thread inherits its parent feed's configurable cooldown but has its own key.
+    await cooldown(e, g, u, "publish", root?.msg ?? feed, root?.feed ?? feed);
+    await serverCap(e, g, "publish", (await rateConfig(e, g)).per_minute);
     await dedupe(
       e,
       g,
       u,
       poll ? JSON.stringify([body, ...poll.choices]) : body,
     );
-    if (root) feed = await replyThread(e, g, root);
-    // Atomic server-wide counter: IDs persist, including gaps after failed sends.
-    const row = await one(
-      e,
-      "UPDATE settings SET seq=seq+1 WHERE g=? AND (feed=? OR EXISTS(SELECT 1 FROM extra_feeds WHERE g=? AND feed=?)) AND seq<2147483647 RETURNING seq",
-      g,
-      root?.feed ?? feed,
-      g,
-      root?.feed ?? feed,
-    );
-    check(
-      row,
-      "The feed changed or the number limit was reached. Reopen /confess.",
-    );
-    const n = row.seq;
-    const secret = await crypt(e, `${g}:${n}:${feed}`, u);
-    const msg = await send(
-      e,
-      feed,
-      poll
-        ? pollCard(n, body, poll.choices, poll.expires, p, category)
-        : confessionCard(n, body, p, root?.n ?? null, category),
-    );
-    try {
-      await e.DB.batch([
-        sql(
-          e,
-          "INSERT INTO posts(g,n,feed,msg,secret,expires) VALUES(?,?,?,?,?,unixepoch()+2592000)",
-          g,
-          n,
-          feed,
-          msg.id,
-          secret,
-        ),
-        sql(
-          e,
-          "INSERT INTO post_details(g,n,root_n,category) VALUES(?,?,?,?)",
-          g,
-          n,
-          root?.n ?? null,
-          category,
-        ),
-        sql(e, "INSERT INTO clean_controls(g,n) VALUES(?,?)", g, n),
-        ...(poll
-          ? [
-              sql(
-                e,
-                "INSERT INTO polls(g,n,question,choices,expires) VALUES(?,?,?,?,?)",
-                g,
-                n,
-                body,
-                JSON.stringify(poll.choices),
-                poll.expires,
-              ),
-            ]
-          : []),
-      ]);
-    } catch (err) {
-      await api(e, messages(feed) + "/" + msg.id, "DELETE").catch(() => {});
-      throw err;
-    }
-    if (!root) await refreshPanel(e, g, feed, true).catch(() => {});
-    return privateData(`Posted #${n} in <#${feed}>.`);
+    const payload = {
+      feed: root?.feed ?? feed,
+      rootN: root?.n ?? null,
+      body,
+      category,
+      poll,
+    };
+    if ((await approvalConfig(e, g))?.enabled)
+      return queuePost(e, g, u, cfg, payload);
+    const posted = await publishPost(e, g, u, payload);
+    return privateData(`Posted #${posted.n} in <#${posted.feed}>.`);
   }
   async function authorize() {
     if (cfg.role === "owner") {
@@ -1926,6 +2653,36 @@ export default {
   },
   async fetch(req, e, ctx) {
     const path = new URL(req.url).pathname;
+    if (
+      path === "/dashboard" ||
+      path === "/oauth/login" ||
+      path === "/oauth/callback"
+    )
+      try {
+        return await dashboard(req, e, {
+          sql,
+          one,
+          crypt,
+          tagFor,
+          reserve,
+          check,
+          api,
+          settings,
+          prefs,
+          rateConfig,
+          approvalConfig,
+          feeds,
+          handle,
+          explain,
+          parseLabels,
+          filterInput,
+        });
+      } catch {
+        return new Response("Dashboard could not complete the request.", {
+          status: 503,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
     if (path === "/" && req.method === "GET")
       return new Response(
         "Bloom's Better Confessions · Discord interactions service\nUse /privacy in Discord for details.",
@@ -2001,6 +2758,38 @@ export default {
         });
       }
       const g = i.guild_id;
+      if (i.type === 2 && i.data.name === "edit") {
+        const n = i.data.options?.find((o) => o.name === "number")?.value;
+        const p = await ownedPost(e, g, i.member.user.id, n);
+        const msg = await api(e, messages(p.feed) + "/" + p.msg);
+        check(
+          msg.author?.id === e.APPLICATION_ID,
+          "The original message is no longer available.",
+        );
+        const { card } = postComponents(msg, n);
+        const value = card[2].content.replace(/^## /, "");
+        return Response.json({
+          type: 9,
+          data: {
+            title: "Edit post #" + n,
+            custom_id: "edit:" + n,
+            components: [
+              {
+                type: 18,
+                label: "Your updated message",
+                component: {
+                  type: 4,
+                  style: 2,
+                  custom_id: "body",
+                  required: true,
+                  max_length: 1800,
+                  value,
+                },
+              },
+            ],
+          },
+        });
+      }
       if (
         (i.type === 2 && ["confess", "poll"].includes(i.data.name)) ||
         (button && i.data.custom_id === "compose")

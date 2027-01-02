@@ -109,6 +109,70 @@ export const commands = [
       ],
     }),
   ]),
+  cmd("edit", "Privately edit your own confession or reply", [number()]),
+  cmd("react", "React anonymously to a confession or reply", [
+    number(),
+    string("reaction", "Choose one reaction or remove your vote", true, {
+      choices: [
+        choice("Heart", "heart"),
+        choice("Like", "like"),
+        choice("Support", "support"),
+        choice("Remove", "remove"),
+      ],
+    }),
+  ]),
+  cmd(
+    "approval",
+    "Enable or disable private moderator review before posting",
+    [
+      {
+        type: 5,
+        name: "enabled",
+        description: "Require approval before public posting",
+        required: false,
+      },
+      channel(
+        "channel",
+        "Private approval channel; omit to create a new one on enable",
+      ),
+    ],
+    true,
+  ),
+  cmd(
+    "rate-limit",
+    "Configure per-channel and server-wide posting limits",
+    [
+      {
+        type: 4,
+        name: "seconds",
+        description: "Member cooldown in seconds (1 to 600)",
+        min_value: 1,
+        max_value: 600,
+        required: false,
+      },
+      {
+        type: 4,
+        name: "per-minute",
+        description:
+          "Maximum total submissions per server per minute (1 to 120)",
+        min_value: 1,
+        max_value: 120,
+        required: false,
+      },
+      channel(
+        "channel",
+        "Optional feed to override, otherwise default for every channel",
+      ),
+      {
+        type: 5,
+        name: "reset-channel",
+        description: "Remove the specified channel override",
+        required: false,
+      },
+    ],
+    true,
+  ),
+  cmd("dashboard", "Open your server administration dashboard"),
   cmd("privacy", "See who can access your identity and for how long"),
   cmd("audit", "Review public identity check receipts", [
     string("before", "Audit ID cursor", false, { max_length: 19 }),
