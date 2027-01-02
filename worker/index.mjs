@@ -7,7 +7,7 @@ const hex = (b) =>
   );
 const bytes = (s) => Uint8Array.from(s.match(/../g), (v) => parseInt(v, 16));
 const privacy =
-  "Confessions and replies are public. The bot encrypts your ID for 30 days or until redaction. Moderators must announce a check in the original public channel or thread before receiving your ID. /audit lists attempts. Server managers configure moderator access; operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
+  "Confessions, replies and polls are public. /self-delete lets authors remove their own posts while their identity link remains verifiable (30 days). Polls use keyed voter identifiers, not public voter names; voters can change their vote until closing, when only totals remain. The bot encrypts your ID for 30 days or until redaction. Moderators must announce a check in the original public channel or thread before receiving your ID. /audit lists attempts. Server managers configure moderator access; operators with keys and data can access IDs. Discord, backups and screenshots can retain data. Avoid identifying details.";
 class Notice extends Error {}
 function explain(err) {
   if (err instanceof Notice) return err.message;
@@ -78,8 +78,14 @@ export async function maintain(e) {
       "UPDATE posts SET secret=NULL WHERE secret IS NOT NULL AND expires<=unixepoch()",
     ),
   ]);
+  await closePolls(e);
+  await sql(
+    e,
+    "DELETE FROM self_delete_claims WHERE expires<=unixepoch()",
+  ).run();
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
-  const key = e.GUILD_ID + ":5";
+  await maintainPanels(e);
+  const key = e.GUILD_ID + ":6";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -581,7 +587,6 @@ export function confessionCard(
           {
             type: 1,
             components: [
-              { type: 2, style: 1, label: "Confess", custom_id: "compose" },
               { type: 2, style: 2, label: "Report", custom_id: "report:" + n },
               { type: 2, style: 2, label: "Reply", custom_id: "reply:" + n },
             ],
@@ -591,6 +596,418 @@ export function confessionCard(
     ],
   };
 }
+const normalizedWords = (value) =>
+  value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+async function filterWords(e, g, parts) {
+  const row = await one(e, "SELECT words FROM word_filters WHERE g=?", g);
+  const blocked = JSON.parse(row?.words ?? "[]");
+  for (const part of parts) {
+    const body = " " + normalizedWords(part) + " ";
+    check(
+      !blocked.some((word) => body.includes(" " + word + " ")),
+      "Your submission contains a word or phrase blocked by this server. Please revise it.",
+    );
+  }
+}
+const unknownMessage = (err) =>
+  [10003, 10008].includes(err.code) || err.status === 404;
+async function removeDiscordPost(e, feed, msg) {
+  try {
+    await api(e, messages(feed) + "/" + msg, "DELETE");
+  } catch (err) {
+    if (!unknownMessage(err)) throw err;
+  }
+}
+async function removePostData(e, g, n) {
+  await e.DB.batch([
+    sql(e, "UPDATE posts SET msg=NULL,secret=NULL WHERE g=? AND n=?", g, n),
+    sql(e, "DELETE FROM self_delete_claims WHERE g=? AND n=?", g, n),
+    sql(e, "DELETE FROM poll_votes WHERE g=? AND n=?", g, n),
+    sql(e, "DELETE FROM polls WHERE g=? AND n=?", g, n),
+  ]);
+}
+async function tagFor(e, purpose, values) {
+  return hex(
+    await crypto.subtle.sign(
+      "HMAC",
+      await derive(e, purpose),
+      text(JSON.stringify(values)),
+    ),
+  );
+}
+function panelCard() {
+  return {
+    flags: 32768,
+    components: [
+      {
+        type: 1,
+        components: [
+          { type: 2, style: 1, label: "Confess", custom_id: "compose" },
+        ],
+      },
+    ],
+  };
+}
+// Match only the bot's dedicated, single-button panel (never a confession card).
+const isPanel = (e, m) =>
+  m?.author?.id === e.APPLICATION_ID &&
+  m.components?.length === 1 &&
+  m.components[0].type === 1 &&
+  m.components[0].components?.length === 1 &&
+  m.components[0].components[0].custom_id === "compose";
+// One leased update per feed. Delete the previous panel before sending its replacement.
+async function refreshPanel(e, g, feed, force = false, remove = false) {
+  if (force)
+    await sql(
+      e,
+      "INSERT INTO confess_panels(g,feed,dirty) VALUES(?,?,1) ON CONFLICT(g,feed) DO UPDATE SET dirty=1",
+      g,
+      feed,
+    ).run();
+  const key = "panel-lock:" + g + ":" + feed,
+    token = crypto.randomUUID();
+  if (!(await reserve(e, key, 90, token))) return false;
+  try {
+    let row = await one(
+      e,
+      "SELECT msg,dirty FROM confess_panels WHERE g=? AND feed=?",
+      g,
+      feed,
+    );
+    const cfg = await one(e, "SELECT * FROM settings WHERE g=?", g);
+    const enabled = cfg && (await isFeed(e, g, cfg, feed));
+    if (remove || !enabled) {
+      if (row?.msg) await removeDiscordPost(e, feed, row.msg);
+      await sql(
+        e,
+        "DELETE FROM confess_panels WHERE g=? AND feed=?",
+        g,
+        feed,
+      ).run();
+      return true;
+    }
+    await channel(e, g, feed);
+    const move = force || !!row?.dirty;
+    // Recover a recently sent but unrecorded panel after an interrupted request.
+    if (!row?.msg) {
+      const recent = await api(e, messages(feed) + "?limit=100");
+      const found = Array.isArray(recent)
+        ? recent.filter((m) => isPanel(e, m))
+        : [];
+      if (found.length) {
+        for (const extra of found.slice(1))
+          await removeDiscordPost(e, feed, extra.id);
+        row = { ...row, msg: found[0].id };
+        await sql(
+          e,
+          "INSERT INTO confess_panels(g,feed,msg,checked) VALUES(?,?,?,unixepoch()) ON CONFLICT(g,feed) DO UPDATE SET msg=excluded.msg,checked=unixepoch()",
+          g,
+          feed,
+          row.msg,
+        ).run();
+      }
+    }
+    if (row?.msg && !move) {
+      try {
+        const m = await api(e, messages(feed) + "/" + row.msg);
+        if (isPanel(e, m)) {
+          await sql(
+            e,
+            "UPDATE confess_panels SET checked=unixepoch() WHERE g=? AND feed=?",
+            g,
+            feed,
+          ).run();
+          return true;
+        }
+      } catch (err) {
+        if (!unknownMessage(err)) throw err;
+      }
+    }
+    // A concurrent confession marks dirty again; the scheduled reconciler moves it later.
+    await sql(
+      e,
+      "INSERT INTO confess_panels(g,feed,msg,checked,dirty) VALUES(?,?,?,unixepoch(),0) ON CONFLICT(g,feed) DO UPDATE SET dirty=0,checked=unixepoch()",
+      g,
+      feed,
+      row?.msg ?? null,
+    ).run();
+    if (row?.msg) await removeDiscordPost(e, feed, row.msg);
+    await sql(
+      e,
+      "UPDATE confess_panels SET msg=NULL WHERE g=? AND feed=?",
+      g,
+      feed,
+    ).run();
+    const nonce = crypto.randomUUID().replaceAll("-", "").slice(0, 24);
+    const fresh = await send(e, feed, {
+      ...panelCard(),
+      nonce,
+      enforce_nonce: true,
+    });
+    try {
+      check(fresh?.id, "Discord did not return the Confess panel ID.");
+      await sql(
+        e,
+        "UPDATE confess_panels SET msg=?,checked=unixepoch() WHERE g=? AND feed=?",
+        fresh.id,
+        g,
+        feed,
+      ).run();
+    } catch (err) {
+      if (fresh?.id) await removeDiscordPost(e, feed, fresh.id).catch(() => {});
+      throw err;
+    }
+    return true;
+  } catch (err) {
+    await sql(
+      e,
+      "UPDATE confess_panels SET dirty=1,checked=unixepoch() WHERE g=? AND feed=?",
+      g,
+      feed,
+    )
+      .run()
+      .catch(() => {});
+    throw err;
+  } finally {
+    await sql(e, "DELETE FROM transient WHERE k=? AND v=?", key, token).run();
+  }
+}
+async function maintainPanels(e) {
+  const g = e.GUILD_ID;
+  if (!g) return;
+  const cfg = await one(e, "SELECT * FROM settings WHERE g=?", g);
+  if (!cfg) return;
+  const active = await feeds(e, g, cfg);
+  const { results: stored } = await sql(
+    e,
+    "SELECT feed,msg,checked,dirty FROM confess_panels WHERE g=? ORDER BY dirty DESC,checked",
+    g,
+  ).all();
+  // Reconcile at most two panels each scheduled run to bound Discord API usage.
+  const missing = active.filter(
+    (id) => !stored.find((r) => r.feed === id && r.msg),
+  );
+  const stale = stored
+    .filter((r) => !active.includes(r.feed))
+    .map((r) => r.feed);
+  const candidates = [
+    ...new Set([
+      ...missing,
+      ...stale,
+      ...stored.filter((r) => active.includes(r.feed)).map((r) => r.feed),
+    ]),
+  ].slice(0, 2);
+  for (const feed of candidates)
+    try {
+      await refreshPanel(e, g, feed, false, !active.includes(feed));
+    } catch {}
+  // Gradually remove old per-message Confess controls without changing post content.
+  const { results: legacy } = await sql(
+    e,
+    "SELECT p.n,p.feed,p.msg FROM posts p LEFT JOIN clean_controls c ON c.g=p.g AND c.n=p.n WHERE p.g=? AND p.msg IS NOT NULL AND c.n IS NULL ORDER BY p.n LIMIT 4",
+    g,
+  ).all();
+  for (const p of legacy)
+    try {
+      let msg;
+      try {
+        msg = await api(e, messages(p.feed) + "/" + p.msg);
+      } catch (err) {
+        if (!unknownMessage(err)) throw err;
+      }
+      if (
+        msg?.author?.id === e.APPLICATION_ID &&
+        Array.isArray(msg.components)
+      ) {
+        let changed = false;
+        function strip(list) {
+          return list.flatMap((c) => {
+            if (c.custom_id === "compose") {
+              changed = true;
+              return [];
+            }
+            if (Array.isArray(c.components)) {
+              const components = strip(c.components);
+              if (c.type === 1 && !components.length) return [];
+              return [{ ...c, components }];
+            }
+            return [c];
+          });
+        }
+        const components = strip(msg.components);
+        if (changed)
+          await api(e, messages(p.feed) + "/" + p.msg, "PATCH", {
+            components,
+            allowed_mentions: mute,
+          });
+      }
+      await sql(
+        e,
+        "INSERT OR IGNORE INTO clean_controls(g,n) VALUES(?,?)",
+        g,
+        p.n,
+      ).run();
+    } catch {}
+}
+function pollModal(feed, p, hours) {
+  const data = composeModal(feed, p);
+  data.title = "Anonymous poll";
+  data.custom_id = "poll:" + feed + ":" + hours;
+  data.components = data.components.filter(
+    (c) => c.component?.custom_id !== "body",
+  );
+  data.components.push(
+    {
+      type: 18,
+      label: "Question",
+      component: {
+        type: 4,
+        style: 1,
+        custom_id: "question",
+        required: true,
+        max_length: 200,
+      },
+    },
+    {
+      type: 18,
+      label: "Choices (2–5, one per line)",
+      component: {
+        type: 4,
+        style: 2,
+        custom_id: "choices",
+        required: true,
+        max_length: 410,
+        placeholder: "First choice\nSecond choice",
+      },
+    },
+  );
+  return data;
+}
+function pollCard(n, question, choices, expires, p, category) {
+  const card = confessionCard(n, question, p, null, category);
+  const list = card.components[0].components;
+  list[0].content = "### Poll #" + n + (category ? " · " + category : "");
+  list[2].content =
+    question +
+    "\n\n" +
+    choices.map((v, i) => i + 1 + ". " + v).join("\n") +
+    "\n\nVoting closes <t:" +
+    expires +
+    ":R>. Votes are private.";
+  list.splice(4, 0, {
+    type: 1,
+    components: [
+      {
+        type: 3,
+        custom_id: "pollvote:" + n,
+        placeholder: "Cast or change your vote",
+        min_values: 1,
+        max_values: 1,
+        options: choices.map((label, i) => ({ label, value: String(i) })),
+      },
+    ],
+  });
+  list.at(-1).components.unshift({
+    type: 2,
+    style: 2,
+    label: "Results",
+    custom_id: "pollresults:" + n,
+  });
+  return card;
+}
+async function closePolls(e) {
+  // Snapshot aggregate totals, then remove the pseudonymous voter keys.
+  await e.DB.batch([
+    sql(
+      e,
+      "UPDATE polls SET final=(SELECT json_group_array(total) FROM (SELECT (SELECT COUNT(*) FROM poll_votes v WHERE v.g=polls.g AND v.n=polls.n AND v.choice=CAST(j.key AS INTEGER)) AS total FROM json_each(polls.choices) j ORDER BY CAST(j.key AS INTEGER))) WHERE final IS NULL AND expires<=unixepoch()",
+    ),
+    sql(
+      e,
+      "DELETE FROM poll_votes WHERE EXISTS(SELECT 1 FROM polls p WHERE p.g=poll_votes.g AND p.n=poll_votes.n AND p.final IS NOT NULL)",
+    ),
+  ]);
+}
+async function pollAction(e, g, u, i) {
+  const [action, id] = i.data.custom_id.split(":");
+  const n = Number(id);
+  const post = await getPost(e, g, n);
+  check(
+    post &&
+      i.message?.author?.id === e.APPLICATION_ID &&
+      post.msg === i.message.id &&
+      post.feed === i.channel_id,
+    "This poll is no longer available.",
+  );
+  const p = await one(e, "SELECT * FROM polls WHERE g=? AND n=?", g, n);
+  check(p, "This poll is no longer available.");
+  const choices = JSON.parse(p.choices);
+  if (action === "pollvote") {
+    const option = i.data.values?.[0],
+      choice = Number(option);
+    check(
+      typeof option === "string" &&
+        /^[0-4]$/.test(option) &&
+        choices[choice] !== undefined,
+      "Choose one of this poll's options.",
+    );
+    const voter = await tagFor(e, "poll-voter", [g, n, u]);
+    const result = await one(
+      e,
+      "INSERT INTO poll_votes(g,n,voter,choice) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM polls q JOIN posts p ON p.g=q.g AND p.n=q.n WHERE q.g=? AND q.n=? AND q.expires>unixepoch() AND q.final IS NULL AND p.msg IS NOT NULL) ON CONFLICT(g,n,voter) DO UPDATE SET choice=excluded.choice RETURNING choice",
+      g,
+      n,
+      voter,
+      choice,
+      g,
+      n,
+    );
+    check(result, "Voting has closed.");
+    return privateData(
+      "Your vote was recorded privately. You can change it until the poll closes.",
+    );
+  }
+  check(action === "pollresults");
+  const latest = await one(
+    e,
+    "SELECT expires,COALESCE(final,(SELECT json_group_array(total) FROM (SELECT (SELECT COUNT(*) FROM poll_votes v WHERE v.g=polls.g AND v.n=polls.n AND v.choice=CAST(j.key AS INTEGER)) AS total FROM json_each(choices) j ORDER BY CAST(j.key AS INTEGER)))) AS totals FROM polls WHERE g=? AND n=?",
+    g,
+    n,
+  );
+  check(latest, "This poll is no longer available.");
+  const counts = JSON.parse(latest.totals);
+  const total = counts.reduce((a, b) => a + b, 0);
+  return privateData(
+    "Poll #" +
+      n +
+      " · " +
+      total +
+      " vote" +
+      (total === 1 ? "" : "s") +
+      "\n" +
+      choices
+        .map(
+          (c, i) =>
+            c +
+            " · " +
+            counts[i] +
+            " (" +
+            (total ? Math.round((counts[i] * 100) / total) : 0) +
+            "%)",
+        )
+        .join("\n") +
+      (latest.expires <= Math.floor(Date.now() / 1000)
+        ? "\nVoting closed."
+        : "\nCloses <t:" + latest.expires + ":R>."),
+  );
+}
+
 async function seal(e, a) {
   return hex(
     await crypto.subtle.sign(
@@ -610,6 +1027,8 @@ export async function handle(e, i) {
   const reportForm =
     i.type === 5 && /^flag:[0-9]+:[0-9A-Za-z]+$/.test(d.custom_id);
   const replyForm = i.type === 5 && /^reply:[0-9]+$/.test(d.custom_id);
+  const pollForm =
+    i.type === 5 && /^poll:[0-9A-Za-z]+:[0-9]+$/.test(d.custom_id);
   const cmd = reportForm
     ? "report"
     : i.type === 5
@@ -650,6 +1069,7 @@ export async function handle(e, i) {
       moderators,
     ).run();
     await sql(e, "DELETE FROM extra_feeds WHERE g=? AND feed=?", g, feed).run();
+    await refreshPanel(e, g, feed).catch(() => {});
     return privateData(
       `Ready in <#${feed}>. Access: ${moderators === "owner" ? "server owner only" : "<@&" + moderators + ">"}. ${reports ? "Logs <#" + reports + ">" : "Private reports via /reports"}.`,
     );
@@ -681,6 +1101,159 @@ export async function handle(e, i) {
     );
   }
   const cfg = await settings(e, g);
+  if (i.type === 3 && /^poll(?:vote|results):[0-9]+$/.test(d.custom_id))
+    return pollAction(e, g, u, i);
+  if (cmd === "word-filter") {
+    requireManager(i);
+    if (options.values !== undefined) {
+      const raw = String(options.values).trim();
+      const words =
+        raw.toLowerCase() === "off"
+          ? []
+          : [...new Set(raw.split("|").map(normalizedWords))];
+      check(
+        words.length <= 50 &&
+          words.every((w) => w.length > 0 && w.length <= 40),
+        "Enter up to 50 words or phrases (40 characters per entry) separated by |, or off.",
+      );
+      await sql(
+        e,
+        "INSERT INTO word_filters(g,words) VALUES(?,?) ON CONFLICT(g) DO UPDATE SET words=excluded.words",
+        g,
+        JSON.stringify(words),
+      ).run();
+    }
+    const row = await one(e, "SELECT words FROM word_filters WHERE g=?", g);
+    const words = JSON.parse(row?.words ?? "[]");
+    return privateData(
+      words.length
+        ? "Word filter (" +
+            words.length +
+            "): " +
+            words.join(" | ").slice(0, 1850)
+        : "Word filter is off.",
+    );
+  }
+  if (cmd === "panel") {
+    requireManager(i);
+    const feed =
+      options.channel ??
+      ((await isFeed(e, g, cfg, i.channel_id ?? "")) ? i.channel_id : cfg.feed);
+    check(
+      await isFeed(e, g, cfg, feed),
+      "Select a configured confession feed.",
+    );
+    const done = await refreshPanel(e, g, feed, true);
+    return privateData(
+      done
+        ? "Refreshed the single Confess panel in <#" + feed + ">."
+        : "The panel is already being refreshed. Try again shortly.",
+    );
+  }
+  if (
+    cmd === "self-delete" ||
+    (i.type === 3 && /^self-delete:[0-9a-f-]{36}$/.test(d.custom_id))
+  ) {
+    const confirmation = i.type === 3;
+    let n = options.number;
+    if (confirmation) {
+      const ticket = await one(
+        e,
+        "DELETE FROM transient WHERE k=? AND expires>unixepoch() RETURNING v",
+        "self-delete:" + g + ":" + u + ":" + d.custom_id,
+      );
+      check(
+        ticket,
+        "This private confirmation expired or belongs to another member. Run /self-delete again.",
+      );
+      n = Number(ticket.v);
+    }
+    check(Number.isSafeInteger(n) && n > 0, "Enter your post number.");
+    const post = await getPost(e, g, n);
+    const tag = await tagFor(e, "self-delete", [g, n, u]);
+    const claim = await one(
+      e,
+      "SELECT tag FROM self_delete_claims WHERE g=? AND n=? AND expires>unixepoch()",
+      g,
+      n,
+    );
+    let owns = claim?.tag === tag;
+    if (!owns && post?.secret && post.expires > Math.floor(Date.now() / 1000)) {
+      const author = await crypt(
+        e,
+        g + ":" + n + ":" + post.feed,
+        post.secret,
+        true,
+      );
+      owns = author === u;
+    }
+    check(
+      post && owns,
+      "You can only delete your own post while its author link is available (30 days).",
+    );
+    if (!confirmation) {
+      const id = "self-delete:" + crypto.randomUUID();
+      await reserve(e, "self-delete:" + g + ":" + u + ":" + id, 60, String(n));
+      return {
+        ...privateData(
+          "Permanently remove your post #" +
+            n +
+            "? This does not remove screenshots, backups or other members' replies. Confirm within 60 seconds.",
+        ),
+        components: [
+          {
+            type: 1,
+            components: [
+              { type: 2, style: 4, label: "Delete my post", custom_id: id },
+            ],
+          },
+        ],
+      };
+    }
+    // Erase the revealable identity first; retain only an expiring retry tag if Discord deletion fails.
+    if (!claim)
+      await e.DB.batch([
+        sql(
+          e,
+          "INSERT OR IGNORE INTO self_delete_claims(g,n,tag,expires) SELECT g,n,?,expires FROM posts WHERE g=? AND n=? AND secret=? AND expires>unixepoch()",
+          tag,
+          g,
+          n,
+          post.secret,
+        ),
+        sql(
+          e,
+          "UPDATE posts SET secret=NULL WHERE g=? AND n=? AND EXISTS(SELECT 1 FROM self_delete_claims WHERE g=? AND n=? AND tag=? AND expires>unixepoch())",
+          g,
+          n,
+          g,
+          n,
+          tag,
+        ),
+      ]);
+    check(
+      (
+        await one(
+          e,
+          "SELECT tag FROM self_delete_claims WHERE g=? AND n=? AND expires>unixepoch()",
+          g,
+          n,
+        )
+      )?.tag === tag,
+      "Your author link expired or the post was removed.",
+    );
+    try {
+      await removeDiscordPost(e, post.feed, post.msg);
+    } catch {
+      return privateData(
+        "Your identity has been erased, but Discord could not remove the message. Restore the bot's access and retry /self-delete.",
+      );
+    }
+    await removePostData(e, g, n);
+    return privateData(
+      "Deleted your post #" + n + " and erased its stored author link.",
+    );
+  }
   if (["feeds", "appearance", "categories", "reveal-reasons"].includes(cmd)) {
     requireManager(i);
     if (cmd === "feeds") {
@@ -699,6 +1272,7 @@ export async function handle(e, i) {
           g,
           id,
         ).run();
+        await refreshPanel(e, g, id, false, true).catch(() => {});
         return privateData("Removed <#" + id + "> from confession feeds.");
       }
       check(
@@ -724,6 +1298,7 @@ export async function handle(e, i) {
         added || (await isFeed(e, g, await settings(e, g), id)),
         "Feed limit reached or configuration changed.",
       );
+      await refreshPanel(e, g, id).catch(() => {});
       return privateData("Added <#" + id + "> as a confession feed.");
     }
     if (cmd === "appearance") {
@@ -787,11 +1362,36 @@ export async function handle(e, i) {
     let feed,
       root = null,
       category = null;
+    let poll = null;
     const body = safeBody(
-      modalValue(d, "body") ??
+      (pollForm ? modalValue(d, "question") : modalValue(d, "body")) ??
         d.components?.find((x) => typeof x.component?.value === "string")
           ?.component?.value,
     );
+    if (pollForm) {
+      const hours = Number(d.custom_id.split(":")[2]);
+      check(
+        Number.isSafeInteger(hours) && hours >= 1 && hours <= 168,
+        "Poll duration must be between 1 and 168 hours.",
+      );
+      const raw = modalValue(d, "choices");
+      check(typeof raw === "string", "Enter two to five choices.");
+      const choices = raw
+        .split(/\r?\n/)
+        .map((v) => v.trim())
+        .filter(Boolean)
+        .map(safeBody);
+      check(
+        body.length <= 200 &&
+          choices.length >= 2 &&
+          choices.length <= 5 &&
+          choices.every((v) => v.length <= 80) &&
+          new Set(choices.map(normalizedWords)).size === choices.length,
+        "Use a question up to 200 characters and two to five distinct choices up to 80 characters each.",
+      );
+      poll = { choices, expires: Math.floor(Date.now() / 1000) + hours * 3600 };
+    }
+    await filterWords(e, g, poll ? [body, ...poll.choices] : [body]);
     if (replyForm) {
       const target = await getPost(e, g, Number(d.custom_id.split(":")[1]));
       check(target, "This confession or reply is no longer available.");
@@ -803,7 +1403,10 @@ export async function handle(e, i) {
       );
       await checkPostChannel(e, g, target, true);
     } else {
-      check(/^confess:[0-9A-Za-z]+$/.test(d.custom_id), "Reopen /confess.");
+      check(
+        pollForm || /^confess:[0-9A-Za-z]+$/.test(d.custom_id),
+        "Reopen /confess or /poll.",
+      );
       feed = d.custom_id.split(":")[1];
       check(
         await isFeed(e, g, cfg, feed),
@@ -821,7 +1424,12 @@ export async function handle(e, i) {
     // A public thread has the same ID as its root message, so the
     // cooldown is scoped to the actual destination even before thread creation.
     await cooldown(e, g, u, "publish", root?.msg ?? feed);
-    await dedupe(e, g, u, body);
+    await dedupe(
+      e,
+      g,
+      u,
+      poll ? JSON.stringify([body, ...poll.choices]) : body,
+    );
     if (root) feed = await replyThread(e, g, root);
     // Atomic server-wide counter: IDs persist, including gaps after failed sends.
     const row = await one(
@@ -841,7 +1449,9 @@ export async function handle(e, i) {
     const msg = await send(
       e,
       feed,
-      confessionCard(n, body, p, root?.n ?? null, category),
+      poll
+        ? pollCard(n, body, poll.choices, poll.expires, p, category)
+        : confessionCard(n, body, p, root?.n ?? null, category),
     );
     try {
       await e.DB.batch([
@@ -862,11 +1472,26 @@ export async function handle(e, i) {
           root?.n ?? null,
           category,
         ),
+        sql(e, "INSERT INTO clean_controls(g,n) VALUES(?,?)", g, n),
+        ...(poll
+          ? [
+              sql(
+                e,
+                "INSERT INTO polls(g,n,question,choices,expires) VALUES(?,?,?,?,?)",
+                g,
+                n,
+                body,
+                JSON.stringify(poll.choices),
+                poll.expires,
+              ),
+            ]
+          : []),
       ]);
     } catch (err) {
       await api(e, messages(feed) + "/" + msg.id, "DELETE").catch(() => {});
       throw err;
     }
+    if (!root) await refreshPanel(e, g, feed, true).catch(() => {});
     return privateData(`Posted #${n} in <#${feed}>.`);
   }
   async function authorize() {
@@ -1079,7 +1704,7 @@ export async function handle(e, i) {
           "The ID was erased, but Discord could not delete the post. Restore the bot’s channel access and retry /redact.",
         );
     }
-    await sql(e, "UPDATE posts SET msg=NULL WHERE g=? AND n=?", g, n).run();
+    await removePostData(e, g, n);
     return privateData("Removed the post and its stored identity.");
   }
   check(
@@ -1309,10 +1934,22 @@ export default {
       }
       const g = i.guild_id;
       if (
-        (i.type === 2 && i.data.name === "confess") ||
+        (i.type === 2 && ["confess", "poll"].includes(i.data.name)) ||
         (button && i.data.custom_id === "compose")
       ) {
         const cfg = await settings(e, g);
+        if (button) {
+          const panel = await one(
+            e,
+            "SELECT msg FROM confess_panels WHERE g=? AND feed=?",
+            g,
+            i.channel_id,
+          );
+          check(
+            panel?.msg === i.message.id,
+            "Use the current Confess panel or /confess.",
+          );
+        }
         const selected = i.data.options?.find(
           (o) => o.name === "channel",
         )?.value;
@@ -1337,7 +1974,14 @@ export default {
         );
         return Response.json({
           type: 9,
-          data: composeModal(feed, await prefs(e, g)),
+          data:
+            i.data.name === "poll"
+              ? pollModal(
+                  feed,
+                  await prefs(e, g),
+                  i.data.options?.find((o) => o.name === "hours")?.value ?? 24,
+                )
+              : composeModal(feed, await prefs(e, g)),
         });
       }
       if (

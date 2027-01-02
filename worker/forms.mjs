@@ -62,6 +62,44 @@ export const commands = [
     ),
   ]),
   cmd("reply", "Reply anonymously in a confession's public thread", [number()]),
+  cmd("self-delete", "Privately remove your own confession, reply or poll", [
+    number("number", "Your post number"),
+  ]),
+  cmd(
+    "word-filter",
+    "Manage the server's blocked words and phrases",
+    [
+      string(
+        "values",
+        "Separate words or phrases with |; enter off to clear; omit to list",
+        false,
+        { max_length: 1800 },
+      ),
+    ],
+    true,
+  ),
+  cmd(
+    "panel",
+    "Repair or move the single Confess button to the bottom of a feed",
+    [
+      channel(
+        "channel",
+        "Configured confession feed (defaults to current or primary)",
+      ),
+    ],
+    true,
+  ),
+  cmd("poll", "Create an anonymous poll in a confession feed", [
+    channel("channel", "Configured confession feed"),
+    {
+      type: 4,
+      name: "hours",
+      description: "Voting duration in hours (default 24)",
+      min_value: 1,
+      max_value: 168,
+      required: false,
+    },
+  ]),
   cmd("privacy", "See who can access your identity and for how long"),
   cmd("audit", "Review public identity check receipts", [
     string("before", "Audit ID cursor", false, { max_length: 19 }),

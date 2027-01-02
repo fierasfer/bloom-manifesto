@@ -32,6 +32,8 @@ let reply,
   postSeq = 0;
 const publicThreads = new Map();
 const replyBodies = [];
+const liveMessages = new Map();
+let panelSeq = 0;
 async function discord(req) {
   const path = new URL(req.url).pathname.slice("/api/v10".length);
   const body = req.method === "DELETE" ? {} : req.body ? await req.json() : {};
@@ -117,9 +119,47 @@ async function discord(req) {
     return Response.json(notice);
   }
   if (
+    /^\/channels\/[^/]+\/messages\/[^/]+$/.test(path) &&
+    !path.endsWith("/messages/notice")
+  ) {
+    if (req.method === "DELETE") {
+      liveMessages.delete(path);
+      return new Response(null, { status: 204 });
+    }
+    const m = liveMessages.get(path);
+    if (!m) return Response.json({ code: 10008 }, { status: 404 });
+    if (req.method === "PATCH") {
+      Object.assign(m, body);
+      return Response.json(m);
+    }
+    return Response.json(m);
+  }
+  if (
     path === "/channels/feed/messages" ||
     path === "/channels/feed2/messages"
   ) {
+    if (req.method === "GET")
+      return Response.json(
+        [...liveMessages.entries()]
+          .filter(([k]) => k.startsWith(path + "/"))
+          .reverse()
+          .map(([, m]) => m),
+      );
+
+    if (
+      body.flags === 32768 &&
+      body.components?.[0]?.components?.[0]?.custom_id === "compose"
+    ) {
+      const id = "panel" + ++panelSeq;
+      const m = {
+        ...body,
+        id,
+        author: { id: "bot" },
+        channel_id: path.split("/")[2],
+      };
+      liveMessages.set(path + "/" + id, m);
+      return Response.json(m);
+    }
     if (body.flags === 32768) posted = body;
     else
       notice = {
@@ -128,11 +168,18 @@ async function discord(req) {
         channel_id: path.split("/")[2],
         content: body.content,
       };
-    return Response.json(
-      body.flags === 32768
-        ? { id: ++postSeq === 1 ? "original" : "original" + postSeq }
-        : notice,
-    );
+    if (body.flags === 32768) {
+      const id = ++postSeq === 1 ? "original" : "original" + postSeq;
+      const m = {
+        ...body,
+        id,
+        author: { id: "bot" },
+        channel_id: path.split("/")[2],
+      };
+      liveMessages.set(path + "/" + id, m);
+      return Response.json(m);
+    }
+    return Response.json(notice);
   }
   if (path.endsWith("/messages/notice") && !missing)
     return Response.json(notice);
@@ -184,6 +231,13 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
     .run();
   await db.exec(migration);
   await db.exec(migration);
+  const v6 = readFileSync(root + "upgrade-v6.sql", "utf8")
+    .split("\n")
+    .filter((l) => l.trim() && !l.startsWith("--"))
+    .join("\n")
+    .trim();
+  await db.exec(v6);
+  await db.exec(v6);
   assert.equal(
     (await db.prepare("SELECT seq FROM settings WHERE g='legacy'").first()).seq,
     77,
@@ -192,7 +246,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 14);
+  assert.equal(commands.length, 18);
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -308,7 +362,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       const buttons = posted.components[0].components.at(-1).components;
       assert.deepEqual(
         buttons.map((b) => b.label),
-        ["Confess", "Report", "Reply"],
+        ["Report", "Reply"],
       );
       assert.equal(
         posted.components[0].components[0].content,
@@ -322,8 +376,23 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
           channel_id: "feed",
           data: b,
         });
-      assert.equal((await click(buttons[0])).custom_id, "confess:feed");
-      const prompt = await click(buttons[1]);
+      const panel = await db
+        .prepare(
+          "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+        )
+        .first();
+      const panelClick = await run("", {}, "reader", {
+        type: 3,
+        message: { author: { id: "bot" }, id: panel.msg },
+        channel_id: "feed",
+        data: { custom_id: "compose" },
+      });
+      assert.equal(panelClick.custom_id, "confess:feed");
+      assert.match(
+        (await click({ custom_id: "compose" })).content,
+        /current Confess panel/,
+      );
+      const prompt = await click(buttons[0]);
       assert.equal(prompt.title, "Report #1");
       const submit = (id) =>
         run("", {}, "reader", {
@@ -708,6 +777,300 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       );
     },
   );
+  await t.test("word filter and one persistent panel per feed", async () => {
+    const old = (
+      await db
+        .prepare(
+          "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+        )
+        .first()
+    ).msg;
+    assert.match(
+      (await run("panel", { channel: "feed" })).content,
+      /Refreshed/,
+    );
+    const next = (
+      await db
+        .prepare(
+          "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+        )
+        .first()
+    ).msg;
+    assert.notEqual(old, next);
+    assert.ok(!liveMessages.has("/channels/feed/messages/" + old));
+    assert.equal(
+      [...liveMessages.keys()].filter((k) =>
+        k.startsWith("/channels/feed/messages/panel"),
+      ).length,
+      1,
+    );
+    assert.match(
+      (await run("word-filter", { values: "spamword | private address" }))
+        .content,
+      /spamword/,
+    );
+    const submit = (value, custom_id = "confess:feed") => ({
+      type: 5,
+      data: {
+        custom_id,
+        components: [
+          { component: { custom_id: "category", values: ["Hockey"] } },
+          { component: { custom_id: "body", value } },
+        ],
+      },
+    });
+    assert.match(
+      (await run("", {}, "filter-user", submit("SPAMWORD!"))).content,
+      /blocked/,
+    );
+    assert.match(
+      (await run("", {}, "filter-user", submit("private-address", "reply:2")))
+        .content,
+      /blocked/,
+    );
+    assert.match(
+      (await run("", {}, "filter-user", submit("spamwording is allowed")))
+        .content,
+      /Posted/,
+    );
+    const latest = (
+      await db
+        .prepare(
+          "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+        )
+        .first()
+    ).msg;
+    assert.notEqual(next, latest);
+    // Simulate an interrupted panel send: the bot can recover its existing single panel.
+    await db
+      .prepare(
+        "UPDATE confess_panels SET msg=NULL WHERE g='guild' AND feed='feed'",
+      )
+      .run();
+    const legacy = await db
+      .prepare(
+        "SELECT n,msg FROM posts WHERE g='guild' AND feed='feed' AND msg IS NOT NULL ORDER BY n DESC LIMIT 1",
+      )
+      .first();
+    const legacyPath = "/channels/feed/messages/" + legacy.msg;
+    liveMessages
+      .get(legacyPath)
+      .components[0].components.at(-1)
+      .components.unshift({
+        type: 2,
+        style: 1,
+        label: "Confess",
+        custom_id: "compose",
+      });
+    await db
+      .prepare("DELETE FROM clean_controls WHERE g='guild' AND n=?")
+      .bind(legacy.n)
+      .run();
+    await cron();
+    assert.equal(
+      (
+        await db
+          .prepare(
+            "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+          )
+          .first()
+      ).msg,
+      latest,
+    );
+    assert.ok(
+      !liveMessages
+        .get(legacyPath)
+        .components[0].components.at(-1)
+        .components.some((c) => c.custom_id === "compose"),
+    );
+
+    assert.equal(
+      [...liveMessages.keys()].filter((k) =>
+        k.startsWith("/channels/feed/messages/panel"),
+      ).length,
+      1,
+    );
+  });
+  await t.test(
+    "author-only private self-deletion with confirmation",
+    async () => {
+      const post = await db
+        .prepare(
+          "SELECT n,msg FROM posts WHERE g='guild' AND feed='feed' AND msg IS NOT NULL ORDER BY n DESC LIMIT 1",
+        )
+        .first();
+      assert.match(
+        (await run("self-delete", { number: post.n }, "intruder")).content,
+        /only delete your own/,
+      );
+      const prompt = await run(
+        "self-delete",
+        { number: post.n },
+        "filter-user",
+      );
+      const custom_id = prompt.components[0].components[0].custom_id;
+      assert.match(
+        (await run("", {}, "intruder", { type: 3, data: { custom_id } }))
+          .content,
+        /belongs to another/,
+      );
+      assert.match(
+        (await run("", {}, "filter-user", { type: 3, data: { custom_id } }))
+          .content,
+        /Deleted your post/,
+      );
+      const row = await db
+        .prepare("SELECT msg,secret FROM posts WHERE g='guild' AND n=?")
+        .bind(post.n)
+        .first();
+      assert.equal(row.msg, null);
+      assert.equal(row.secret, null);
+      assert.ok(!liveMessages.has("/channels/feed/messages/" + post.msg));
+      assert.match(
+        (await run("", {}, "filter-user", { type: 3, data: { custom_id } }))
+          .content,
+        /expired/,
+      );
+    },
+  );
+  await t.test(
+    "anonymous polls: filter, private revoting, counts and closure",
+    async () => {
+      const modal = await run(
+        "poll",
+        { channel: "feed", hours: 1 },
+        "poll-author",
+      );
+      assert.equal(modal.custom_id, "poll:feed:1");
+      const submit = (question, choices) => ({
+        type: 5,
+        data: {
+          custom_id: modal.custom_id,
+          components: [
+            { component: { custom_id: "category", values: ["Hockey"] } },
+            { component: { custom_id: "question", value: question } },
+            { component: { custom_id: "choices", value: choices } },
+          ],
+        },
+      });
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            "poll-author",
+            submit("Question?", "Nice\nspamword"),
+          )
+        ).content,
+        /blocked/,
+      );
+      assert.match(
+        (await run("", {}, "poll-author", submit("Question?", "Same\nSAME")))
+          .content,
+        /distinct/,
+      );
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            "poll-author",
+            submit("Best season?", "Winter\nSummer"),
+          )
+        ).content,
+        /Posted/,
+      );
+      const poll = await db
+        .prepare(
+          "SELECT p.n,p.msg,q.expires FROM posts p JOIN polls q ON p.g=q.g AND p.n=q.n WHERE p.g='guild'",
+        )
+        .first();
+      assert.ok(poll.expires > Math.floor(Date.now() / 1000));
+      assert.ok(!JSON.stringify(posted).includes("poll-author"));
+      function click(action, user, values = [], channel_id = "feed") {
+        return run("", {}, user, {
+          type: 3,
+          message: { id: poll.msg, author: { id: "bot" } },
+          channel_id,
+          data: { custom_id: action + ":" + poll.n, values },
+        });
+      }
+      assert.match(
+        (await click("pollvote", "voter1", ["0"], "feed2")).content,
+        /no longer available/,
+      );
+      assert.match(
+        (await click("pollvote", "voter1", ["0"])).content,
+        /recorded privately/,
+      );
+      assert.match(
+        (await click("pollvote", "voter1", ["1"])).content,
+        /recorded privately/,
+      );
+      assert.match(
+        (await click("pollvote", "voter2", ["1"])).content,
+        /recorded privately/,
+      );
+      assert.match(
+        (await click("pollresults", "reader")).content,
+        /Summer · 2/,
+      );
+      const votes = (
+        await db
+          .prepare(
+            "SELECT voter,choice FROM poll_votes WHERE g='guild' AND n=?",
+          )
+          .bind(poll.n)
+          .all()
+      ).results;
+      assert.equal(votes.length, 2);
+      assert.ok(votes.every((v) => /^[a-f0-9]{64}$/.test(v.voter)));
+      await db
+        .prepare(
+          "UPDATE polls SET expires=unixepoch()-1 WHERE g='guild' AND n=?",
+        )
+        .bind(poll.n)
+        .run();
+      assert.match(
+        (await click("pollvote", "voter3", ["0"])).content,
+        /closed/,
+      );
+      await cron();
+      assert.equal(
+        (
+          await db
+            .prepare(
+              "SELECT COUNT(*) AS total FROM poll_votes WHERE g='guild' AND n=?",
+            )
+            .bind(poll.n)
+            .first()
+        ).total,
+        0,
+      );
+      assert.match(
+        (await click("pollresults", "reader")).content,
+        /Summer · 2/,
+      );
+      const confirm = await run(
+        "self-delete",
+        { number: poll.n },
+        "poll-author",
+      );
+      assert.match(
+        (
+          await run("", {}, "poll-author", {
+            type: 3,
+            data: { custom_id: confirm.components[0].components[0].custom_id },
+          })
+        ).content,
+        /Deleted/,
+      );
+      assert.match(
+        (await click("pollresults", "reader")).content,
+        /no longer available/,
+      );
+    },
+  );
 });
 
 import { validate } from "./index.mjs";
@@ -745,7 +1108,7 @@ test("long and multiline posts keep their full text and spacing", () => {
     assert.equal(card.components[0].type, 17);
     assert.equal(card.components[0].components[2].content, body);
     assert.equal(
-      card.components[0].components[4].components[1].custom_id,
+      card.components[0].components[4].components[0].custom_id,
       "report:12",
     );
   }

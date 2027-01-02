@@ -1,6 +1,6 @@
 # Bloom's Better Confessions
 
-A Discord confession bot for multiple servers. Members submit text privately with `/confess`. Better Confessions posts a numbered embed in the server feed. The database stores message references and encrypted authors, without a copy of the confession text.
+A Discord confession bot for multiple servers. Members submit text privately with `/confess`. Better Confessions posts a numbered embed in the server feed. The database stores message references and encrypted authors, without a copy of regular confession or reply text. Poll questions and choices are stored to support voting and results.
 
 **Before revealing an author, Better Confessions posts a message in the original feed.**
 
@@ -23,7 +23,7 @@ The deployed Worker needs these bindings in Cloudflare **Settings → Variables 
 | INTERACTIONS_URL | HTTPS URL ending in /interactions |
 | DB | D1 binding configured separately under Bindings |
 
-The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers fourteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
+The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers eighteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
 
 The Worker verifies signatures and timestamps and rejects duplicate action IDs. Confirmation tickets are single-use and valid for 60 seconds. D1 stores encrypted authors with a 30-day access cutoff and scheduled cleanup. Ordinary SQL updates and deletes of audit entries are blocked by triggers. Account administrators with database and deployment control remain trusted. Do not log request bodies or webhook URLs.
 
@@ -31,9 +31,9 @@ The Worker verifies signatures and timestamps and rejects duplicate action IDs. 
 
 Use Node 24. Run `npm ci --prefix worker` and `npm test --prefix worker` to exercise a local Worker with D1 and simulated Discord. Worker command definitions live in `worker/forms.mjs`. Run `node worker/generate.mjs` to validate them, and increment the registration version in maintain() to re-register changes. An update on GitHub does not automatically deploy the Worker.
 
-### Worker v5 features and setup
+### Worker features and setup
 
-Existing feeds, counters, encrypted identities, reports and audit records are preserved. Before upgrading an existing D1 database, apply [worker/upgrade-v5.sql](worker/upgrade-v5.sql) (additive and safe to repeat). For a fresh database, use the full schema below. Keep the existing IDENTITY_KEY and all bindings.
+Existing feeds, counters, encrypted identities, reports and audit records are preserved. Before upgrading an existing D1 database, apply [worker/upgrade-v5.sql](worker/upgrade-v5.sql) (additive and safe to repeat). For v6, also apply [worker/upgrade-v6.sql](worker/upgrade-v6.sql), which adds private self-deletion, blocked-word configuration, panels, and polls. For a fresh database, use the full schema below. Keep the existing IDENTITY_KEY and all bindings.
 
 | Command | Use |
 |---|---|
@@ -46,6 +46,19 @@ Existing feeds, counters, encrypted identities, reports and audit records are pr
 | /reveal-reasons values:Safety review \| Rule violation | Configure up to ten reasons; use default to restore defaults or omit values to list. |
 | /reports status:open | Review open, resolved or all reports; use before to page through older results. |
 | /resolve report:… outcome:… | Close a report as Dismissed, Action taken or Post removed (redact first for the last option). |
+
+### Worker v6 additions
+
+| Command | Use |
+|---|---|
+| /self-delete number:… | Privately confirm deletion of your own confession, reply or poll while your author link is still verifiable (up to 30 days). Erases the stored author link and deletes the Discord message. Other members' replies are not deleted. |
+| /word-filter values:word \| phrase | Set up to 50 case-insensitive blocked words/phrases (40 characters each). Use off to clear; omit values to view. Matches whole words/phrases, with Unicode normalization and punctuation separation. Applied to new confessions, replies, poll questions and choices. |
+| /panel channel:… | Repair or move the single Confess panel to the bottom of a configured feed. By default, use the current feed or primary. The bot automatically replaces the panel after a new top-level post. |
+| /poll channel:… hours:24 | Create an anonymous poll with two to five choices, one per line. Duration is 1–168 hours (24 by default). Members can vote once and change their vote while open; Results shows current/final totals privately. |
+
+New post cards have Report and Reply buttons, but no individual Confess button. Scheduled maintenance restores missing panels and gradually removes old per-post Confess controls (four older posts per run, preserving content and other controls). Panel updates are leased per channel; the reconciler repairs missing or interrupted panels. A very old untracked panel that is no longer among the latest 100 messages may require manual removal.
+
+Poll creators use the same numbered, encrypted author links and accountable moderation as other posts. Ballots use a per-poll keyed pseudonymous identifier and never show member identities in the voting interface. On close, only aggregate totals remain and the voter keys are deleted. Operators who control the key and database could correlate keyed identifiers before closure. Poll questions/choices are retained until the poll is removed. Screenshots and Discord/backups may retain content after deletion.
 
 On each confession feed, grant the bot **Create Public Threads** and **Send Messages in Threads** as well as the existing permissions. Members can click Reply instead of posting under their own names; optionally deny ordinary members Send Messages in Threads if the server wants bot-only anonymous discussion. Replies receive their own persistent server-wide IDs and can be individually reported, redacted or revealed. The original thread must remain public and unlocked for new replies. Existing posts may use /reply even if they predate the Reply button; existing cards are not rewritten.
 
