@@ -23,13 +23,33 @@ The deployed Worker needs these bindings in Cloudflare **Settings → Variables 
 | INTERACTIONS_URL | HTTPS URL ending in /interactions |
 | DB | D1 binding configured separately under Bindings |
 
-The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers eight guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
+The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers fourteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
 
 The Worker verifies signatures and timestamps and rejects duplicate action IDs. Confirmation tickets are single-use and valid for 60 seconds. D1 stores encrypted authors with a 30-day access cutoff and scheduled cleanup. Ordinary SQL updates and deletes of audit entries are blocked by triggers. Account administrators with database and deployment control remain trusted. Do not log request bodies or webhook URLs.
 
 ### Worker development
 
-Use Node 24. Run `npm ci --prefix worker` and `npm test --prefix worker` to exercise a local Worker with D1 and simulated Discord. Run `npm ci` and `node worker/generate.mjs` from the root after changing the Discord command definitions. Increment the registration version in maintain() to re-register changed commands. An update on GitHub does not automatically deploy the Worker.
+Use Node 24. Run `npm ci --prefix worker` and `npm test --prefix worker` to exercise a local Worker with D1 and simulated Discord. Worker command definitions live in `worker/forms.mjs`. Run `node worker/generate.mjs` to validate them, and increment the registration version in maintain() to re-register changes. An update on GitHub does not automatically deploy the Worker.
+
+### Worker v5 features and setup
+
+Existing feeds, counters, encrypted identities, reports and audit records are preserved. Before upgrading an existing D1 database, apply [worker/upgrade-v5.sql](worker/upgrade-v5.sql) (additive and safe to repeat). For a fresh database, use the full schema below. Keep the existing IDENTITY_KEY and all bindings.
+
+| Command | Use |
+|---|---|
+| /setup | Configure the primary public feed, moderator role and optional private logs channel. |
+| /feeds action:add channel:… | Add a public feed (maximum ten total); use list/remove to manage feeds. |
+| /confess channel:… | Choose a configured feed; otherwise use the current feed or primary. |
+| /reply number:… | Open an anonymous reply form; the bot creates a public thread from the root confession on the first reply. The Reply button does the same. |
+| /appearance color:#9899CE title:Confession style:plain | Customize accent, heading and typography for new posts; omit options to list current settings. |
+| /categories values:School \| Hockey | Configure up to ten unique categories; use off to disable or omit values to list. |
+| /reveal-reasons values:Safety review \| Rule violation | Configure up to ten reasons; use default to restore defaults or omit values to list. |
+| /reports status:open | Review open, resolved or all reports; use before to page through older results. |
+| /resolve report:… outcome:… | Close a report as Dismissed, Action taken or Post removed (redact first for the last option). |
+
+On each confession feed, grant the bot **Create Public Threads** and **Send Messages in Threads** as well as the existing permissions. Members can click Reply instead of posting under their own names; optionally deny ordinary members Send Messages in Threads if the server wants bot-only anonymous discussion. Replies receive their own persistent server-wide IDs and can be individually reported, redacted or revealed. The original thread must remain public and unlocked for new replies. Existing posts may use /reply even if they predate the Reply button; existing cards are not rewritten.
+
+New identity checks have HMAC-signed receipts published in the original channel/thread before disclosure and stored in immutable D1 audit tables. /audit verifies receipts; old audit entries are unsealed. This is tamper-resistant, not tamper-proof against an operator who controls both the database and encryption key. Posting and replying share a 60-second per-member server cooldown, repeated submissions are blocked for ten minutes, and repeat reports of the same post by the same member are blocked for one day. Reports and replies never disclose their authors publicly. All Discord sends disable mentions, including moderator audit receipts. Reports remain available for 30 days; the resolution log persists without reporter identities.
 
 For a new environment, bind an empty D1 database as DB and apply worker/schema.sql once. Deploy worker/index.mjs with forms.mjs as its sibling module, a compatibility date of 2025-12-01 or newer, and the cron schedule `*/2 * * * *`. Configure the bindings above and a dedicated custom domain. Verify that unsigned POST requests to /interactions return 401. Never commit tokens or private configuration.
 

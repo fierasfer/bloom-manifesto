@@ -27,7 +27,11 @@ let reply,
   commands = [],
   seq = 0,
   report,
-  dm;
+  dm,
+  revoked = false,
+  postSeq = 0;
+const publicThreads = new Map();
+const replyBodies = [];
 async function discord(req) {
   const path = new URL(req.url).pathname.slice("/api/v10".length);
   const body = req.method === "DELETE" ? {} : req.body ? await req.json() : {};
@@ -51,14 +55,17 @@ async function discord(req) {
     ]);
   if (path.startsWith("/guilds/guild/members/")) {
     let id = path.split("/").pop();
-    return Response.json({ user: { id }, roles: id === "bot" ? [] : ["mods"] });
+    return Response.json({
+      user: { id },
+      roles: id === "bot" || revoked ? [] : ["mods"],
+    });
   }
   if (path === "/users/@me/channels") return Response.json({ id: "dm" });
   if (path === "/channels/dm/messages") {
     dm = body;
     return Response.json({});
   }
-  if (path === "/channels/feed")
+  if (path === "/channels/feed" || path === "/channels/feed2")
     return Response.json({
       type: 0,
       guild_id: "guild",
@@ -81,16 +88,51 @@ async function discord(req) {
     report = body;
     return Response.json({});
   }
-  if (path === "/channels/feed/messages") {
+  if (path.endsWith("/threads") && req.method === "POST") {
+    const [, , parent, , id] = path.split("/");
+    const t = {
+      id,
+      type: 11,
+      guild_id: "guild",
+      parent_id: parent,
+      thread_metadata: { locked: false },
+    };
+    publicThreads.set(id, t);
+    return Response.json(t);
+  }
+  if (publicThreads.has(path.split("/")[2]) && path.split("/").length === 3)
+    return Response.json(publicThreads.get(path.split("/")[2]));
+  if (publicThreads.has(path.split("/")[2]) && path.endsWith("/messages")) {
+    const id = path.split("/")[2];
+    if (body.flags === 32768) {
+      replyBodies.push(body);
+      return Response.json({ id: "reply" + ++postSeq });
+    }
+    notice = {
+      author: { id: "bot" },
+      id: "notice",
+      channel_id: id,
+      content: body.content,
+    };
+    return Response.json(notice);
+  }
+  if (
+    path === "/channels/feed/messages" ||
+    path === "/channels/feed2/messages"
+  ) {
     if (body.flags === 32768) posted = body;
     else
       notice = {
         author: { id: "bot" },
         id: "notice",
-        channel_id: "feed",
+        channel_id: path.split("/")[2],
         content: body.content,
       };
-    return Response.json(body.flags === 32768 ? { id: "original" } : notice);
+    return Response.json(
+      body.flags === 32768
+        ? { id: ++postSeq === 1 ? "original" : "original" + postSeq }
+        : notice,
+    );
   }
   if (path.endsWith("/messages/notice") && !missing)
     return Response.json(notice);
@@ -124,12 +166,33 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   });
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
-  await db.exec(readFileSync(root + "schema.sql", "utf8").trim());
+  const migration = readFileSync(root + "upgrade-v5.sql", "utf8")
+    .split("\n")
+    .filter((line) => line.trim() && !line.startsWith("--"))
+    .join("\n")
+    .trim();
+  const schema = readFileSync(root + "schema.sql", "utf8").trim();
+  await db.exec(
+    schema
+      .slice(0, schema.indexOf("CREATE TABLE IF NOT EXISTS extra_feeds"))
+      .trim(),
+  );
+  await db
+    .prepare(
+      "INSERT INTO settings(g,feed,role,seq) VALUES('legacy','old','owner',77)",
+    )
+    .run();
+  await db.exec(migration);
+  await db.exec(migration);
+  assert.equal(
+    (await db.prepare("SELECT seq FROM settings WHERE g='legacy'").first()).seq,
+    77,
+  );
   const base = "https://bloom.test";
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 8);
+  assert.equal(commands.length, 14);
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -245,7 +308,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       const buttons = posted.components[0].components.at(-1).components;
       assert.deepEqual(
         buttons.map((b) => b.label),
-        ["Confess", "Report"],
+        ["Confess", "Report", "Reply"],
       );
       assert.equal(
         posted.components[0].components[0].content,
@@ -361,6 +424,214 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       assert.match(report.content, /redaction/);
       await assert.rejects(db.prepare("delete from audit").run());
       await cron();
+    },
+  );
+  await t.test(
+    "multi-feed, category & styling, shared sequence and spam defenses",
+    async () => {
+      assert.match(
+        (await run("feeds", { action: "add", channel: "feed2" })).content,
+        /Added/,
+      );
+      assert.match((await run("feeds", { action: "list" })).content, /feed2/);
+      assert.match(
+        (await run("categories", { values: "School | Hockey" })).content,
+        /School · Hockey/,
+      );
+      assert.match(
+        (
+          await run("appearance", {
+            color: "#ABCDEF",
+            title: "Secret",
+            style: "plain",
+          })
+        ).content,
+        /ABCDEF/,
+      );
+      const modal = await run("confess", { channel: "feed2" }, "newauthor");
+      assert.equal(modal.custom_id, "confess:feed2");
+      assert.deepEqual(
+        modal.components[0].component.options.map((o) => o.label),
+        ["School", "Hockey"],
+      );
+      const submit = (text, category = "Hockey") => ({
+        type: 5,
+        data: {
+          custom_id: modal.custom_id,
+          components: [
+            { component: { custom_id: "category", values: [category] } },
+            { component: { custom_id: "body", value: text } },
+          ],
+        },
+      });
+      assert.match(
+        (await run("", {}, "newauthor", submit("@everyone hello"))).content,
+        /mentions/,
+      );
+      assert.match(
+        (await run("", {}, "newauthor", submit("hello", "Invalid"))).content,
+        /Categories changed/,
+      );
+      assert.match(
+        (await run("", {}, "newauthor", submit("Safe message"))).content,
+        /Posted #2/,
+      );
+      assert.equal(posted.components[0].accent_color, 0xabcdef);
+      assert.match(
+        posted.components[0].components[0].content,
+        /Secret #2 · Hockey/,
+      );
+      assert.equal(posted.components[0].components[2].content, "Safe message");
+      assert.deepEqual(posted.allowed_mentions.parse, []);
+      assert.match(
+        (await run("", {}, "newauthor", submit("another"))).content,
+        /Please wait/,
+      );
+      const second = await db
+        .prepare("SELECT feed,msg FROM posts WHERE g='guild' AND n=2")
+        .first();
+      assert.equal(second.feed, "feed2");
+      // Simulate the cooldown elapsing while the ten-minute keyed duplicate marker remains.
+      await db
+        .prepare(
+          "UPDATE transient SET expires=0 WHERE k NOT LIKE 'duplicate:%' AND k NOT LIKE 'interaction:%'",
+        )
+        .run();
+      assert.match(
+        (await run("", {}, "newauthor", submit("Safe message"))).content,
+        /duplicates/,
+      );
+
+      await cron();
+      assert.equal(
+        (await db.prepare("SELECT seq FROM settings WHERE g='guild'").first())
+          .seq,
+        2,
+      );
+    },
+  );
+  await t.test(
+    "anonymous thread replies, independent reports and configurable reasons",
+    async () => {
+      const root = await db
+        .prepare("SELECT msg FROM posts WHERE g='guild' AND n=2")
+        .first();
+      const modal = await run("", {}, "replyauthor", {
+        type: 3,
+        message: { id: root.msg, author: { id: "bot" } },
+        channel_id: "feed2",
+        data: { custom_id: "reply:2" },
+      });
+      assert.equal(modal.custom_id, "reply:2");
+      assert.match(
+        (
+          await run("", {}, "replyauthor", {
+            type: 5,
+            data: {
+              custom_id: modal.custom_id,
+              components: [
+                { component: { custom_id: "body", value: "A helpful reply" } },
+              ],
+            },
+          })
+        ).content,
+        /Posted #3/,
+      );
+      const replyPost = await db
+        .prepare(
+          "SELECT p.feed,p.msg,d.root_n FROM posts p JOIN post_details d ON p.g=d.g AND p.n=d.n WHERE p.g='guild' AND p.n=3",
+        )
+        .first();
+      assert.equal(replyPost.feed, root.msg);
+      assert.equal(replyPost.root_n, 2);
+      assert.ok(!JSON.stringify(replyBodies).includes("replyauthor"));
+      assert.deepEqual(replyBodies[0].allowed_mentions.parse, []);
+      assert.match(
+        (await run("report", { number: 3, reason: "Harassment" }, "reporter"))
+          .content,
+        /privately/,
+      );
+      assert.match((await run("reports")).content, /Post #3/);
+      const id = (
+        await db
+          .prepare("SELECT id FROM reports WHERE g='guild' AND n=3")
+          .first()
+      ).id;
+      assert.match(
+        (await run("resolve", { report: id, outcome: "Dismissed" }, "author"))
+          .content,
+        /role required/,
+      );
+      assert.match(
+        (await run("resolve", { report: id, outcome: "Dismissed" })).content,
+        /resolved/,
+      );
+      assert.match(
+        (await run("reports", { status: "resolved" })).content,
+        /Dismissed/,
+      );
+      assert.match(
+        (await run("resolve", { report: id, outcome: "Dismissed" })).content,
+        /already resolved/,
+      );
+      assert.match(
+        (
+          await run("reveal-reasons", {
+            values: "Safety review | Rule violation",
+          })
+        ).content,
+        /Safety review/,
+      );
+      const opts = { number: 3, reason: "Safety review" };
+      const ac = await (
+        await signed({
+          id: "autocomplete",
+          type: 4,
+          application_id: "bot",
+          guild_id: "guild",
+          member: { user: { id: "mod" }, roles: ["mods"] },
+          data: {
+            name: "reveal",
+            options: [{ name: "reason", value: "safety", focused: true }],
+          },
+        })
+      ).json();
+      assert.deepEqual(ac, {
+        type: 8,
+        data: { choices: [{ name: "Safety review", value: "Safety review" }] },
+      });
+
+      assert.match(
+        (await run("reveal", { number: 3, reason: "Harassment" })).content,
+        /configured reason/,
+      );
+      let prompt = await run("reveal", opts);
+      const click = {
+        type: 3,
+        data: { custom_id: prompt.components[0].components[0].custom_id },
+      };
+      revoked = true;
+      assert.match((await run("", {}, "mod", click)).content, /access changed/);
+      revoked = false;
+      prompt = await run("reveal", opts, "freshmod");
+      const result = await run("", {}, "freshmod", {
+        type: 3,
+        data: { custom_id: prompt.components[0].components[0].custom_id },
+      });
+      assert.match(result.content, /replyauthor/);
+      assert.match(notice.content, /checked reply #3.*Receipt/);
+      assert.match((await run("audit")).content, /Verified/);
+      await assert.rejects(
+        db.prepare("UPDATE audit_seals SET receipt='bad'").run(),
+      );
+      assert.match(
+        (await run("feeds", { action: "remove", channel: "feed2" })).content,
+        /Removed/,
+      );
+      assert.match(
+        (await run("confess", { channel: "feed2" })).content,
+        /configured confession feed/,
+      );
     },
   );
 });
