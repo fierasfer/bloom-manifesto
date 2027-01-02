@@ -148,7 +148,7 @@ async function discord(req) {
 
     if (
       body.flags === 32768 &&
-      body.components?.[0]?.components?.[0]?.custom_id === "compose"
+      body.components?.at(-1)?.components?.[0]?.custom_id === "compose"
     ) {
       const id = "panel" + ++panelSeq;
       const m = {
@@ -797,6 +797,11 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
         .first()
     ).msg;
     assert.notEqual(old, next);
+    const newPanel = liveMessages.get("/channels/feed/messages/" + next);
+    assert.equal(newPanel.components[0].content, "## Confess anonymously");
+    assert.equal(newPanel.components[1].components.length, 1);
+    assert.equal(newPanel.components[1].components[0].label, "Confess");
+
     assert.ok(!liveMessages.has("/channels/feed/messages/" + old));
     assert.equal(
       [...liveMessages.keys()].filter((k) =>
@@ -841,6 +846,24 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
         .first()
     ).msg;
     assert.notEqual(next, latest);
+    // A v6 panel without the heading is automatically replaced on maintenance.
+    const oldPanel = liveMessages.get("/channels/feed/messages/" + latest);
+    oldPanel.components.shift();
+    await cron();
+    const upgraded = (
+      await db
+        .prepare(
+          "SELECT msg FROM confess_panels WHERE g='guild' AND feed='feed'",
+        )
+        .first()
+    ).msg;
+    assert.notEqual(upgraded, latest);
+    assert.equal(
+      liveMessages.get("/channels/feed/messages/" + upgraded).components[0]
+        .content,
+      "## Confess anonymously",
+    );
+
     // Simulate an interrupted panel send: the bot can recover its existing single panel.
     await db
       .prepare(
@@ -875,7 +898,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
           )
           .first()
       ).msg,
-      latest,
+      upgraded,
     );
     assert.ok(
       !liveMessages

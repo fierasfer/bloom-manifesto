@@ -641,10 +641,12 @@ async function tagFor(e, purpose, values) {
     ),
   );
 }
+const PANEL_HEADING = "## Confess anonymously";
 function panelCard() {
   return {
     flags: 32768,
     components: [
+      { type: 10, content: PANEL_HEADING },
       {
         type: 1,
         components: [
@@ -654,13 +656,17 @@ function panelCard() {
     ],
   };
 }
-// Match only the bot's dedicated, single-button panel (never a confession card).
+// Recognize both the previous single-button panel and the new headed layout.
 const isPanel = (e, m) =>
   m?.author?.id === e.APPLICATION_ID &&
-  m.components?.length === 1 &&
-  m.components[0].type === 1 &&
-  m.components[0].components?.length === 1 &&
-  m.components[0].components[0].custom_id === "compose";
+  (m.components?.length === 1 ||
+    (m.components?.length === 2 &&
+      m.components[0].type === 10 &&
+      m.components[0].content === PANEL_HEADING)) &&
+  m.components.at(-1).type === 1 &&
+  m.components.at(-1).components?.length === 1 &&
+  m.components.at(-1).components[0].custom_id === "compose";
+const isCurrentPanel = (e, m) => isPanel(e, m) && m.components.length === 2;
 // One leased update per feed. Delete the previous panel before sending its replacement.
 async function refreshPanel(e, g, feed, force = false, remove = false) {
   if (force)
@@ -716,7 +722,7 @@ async function refreshPanel(e, g, feed, force = false, remove = false) {
     if (row?.msg && !move) {
       try {
         const m = await api(e, messages(feed) + "/" + row.msg);
-        if (isPanel(e, m)) {
+        if (isCurrentPanel(e, m)) {
           await sql(
             e,
             "UPDATE confess_panels SET checked=unixepoch() WHERE g=? AND feed=?",
