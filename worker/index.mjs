@@ -85,7 +85,7 @@ export async function maintain(e) {
   ).run();
   if (!e.DISCORD_TOKEN || !e.IDENTITY_KEY || !e.GUILD_ID) return;
   await maintainPanels(e);
-  const key = e.GUILD_ID + ":6";
+  const key = e.GUILD_ID + ":7";
   const state = await one(e, "SELECT * FROM app WHERE app=?", e.APPLICATION_ID);
   if (state?.registered === key) return;
   const app = await api(e, "/applications/@me");
@@ -1023,6 +1023,58 @@ async function seal(e, a) {
     ),
   );
 }
+const tutorialPages = {
+  members: [
+    "## Better Confessions · Members",
+    "**1. Confess** — Click the Confess button in a configured feed, or use `/confess`. Choose a category if prompted and submit privately.",
+    "**2. Reply** — Click Reply or use `/reply number:` to reply anonymously in the confession’s public thread.",
+    "**3. Poll** — Use `/poll`, enter a question and 2–5 choices (one per line), and choose a duration. Vote using the poll menu; you can change your vote or check Results.",
+    "**4. Report** — Click Report or run `/report` to flag a post privately. Do not share anyone’s private information.",
+    "**5. Delete your post** — Use `/self-delete number:` and confirm privately within 30 days.",
+    "**Privacy:** Posts and threads are public, but your account is not shown to readers. Moderators can check the author for 30 days only after a public identity-check notice. Operators with the keys and database may access stored IDs. Use `/privacy` for details and `/audit` for checks. Avoid sharing identifying details.",
+  ].join("\n\n"),
+  moderators: [
+    "## Better Confessions · Moderators",
+    "**Review reports** — `/reports status:open` shows your private queue. Use `/resolve report: outcome:` to close a report.",
+    "**Remove harmful posts** — `/redact number:` deletes a post and erases the stored author link. For a Post removed resolution, redact before resolving.",
+    "**Check an author** — Use `/reveal number: reason:` only when necessary, then confirm. BBC posts a public notice with your name and reason before revealing the ID privately. The check is logged in `/audit` and the author is notified when possible.",
+    "**Remember:** Author links expire after 30 days. Do not share identities or reports outside the moderation team. Access requires the configured moderator role, or the server owner if no role was set.",
+  ].join("\n\n"),
+  setup: [
+    "## Better Confessions · Server setup",
+    "**1. Configure** — Run `/setup feed: moderators: logs:`. Choose a public text channel, optional moderator role and separate private logs channel.",
+    "**2. Give BBC permissions** — View Channel, Read Message History, Send Messages, Embed Links, Create Public Threads and Send Messages in Threads. Keep your logs channel private.",
+    "**3. Manage feeds** — `/feeds action:add channel:` enables another channel (up to 10). Use `/panel` if the single Confess button needs refreshing.",
+    "**4. Customize** — `/appearance` changes the post heading/color/style. `/categories values:`, `/word-filter values:` and `/reveal-reasons values:` accept entries separated by |. Use off for categories/filters, default for reveal reasons.",
+    "**5. Test** — Try a harmless confession, reply, poll and private report using test accounts. Confirm that a non-moderator cannot check identities. Keep a private logs channel and review reports regularly.",
+    "Configuration requires Manage Server or Administrator.",
+  ].join("\n\n"),
+};
+function tutorialPage(topic = "members") {
+  check(
+    Object.hasOwn(tutorialPages, topic),
+    "Choose Members, Moderators or Server setup.",
+  );
+  return {
+    ...privateData(tutorialPages[topic]),
+    components: [
+      {
+        type: 1,
+        components: [
+          ["members", "Members"],
+          ["moderators", "Moderators"],
+          ["setup", "Server setup"],
+        ].map(([id, label]) => ({
+          type: 2,
+          style: id === topic ? 1 : 2,
+          label,
+          custom_id: "tutorial:" + id,
+          disabled: id === topic,
+        })),
+      },
+    ],
+  };
+}
 export async function handle(e, i) {
   const g = i.guild_id,
     u = i.member.user.id,
@@ -1043,6 +1095,7 @@ export async function handle(e, i) {
         ? "confirm"
         : d.name;
   if (cmd === "privacy") return privateData(privacy);
+  if (cmd === "tutorial") return tutorialPage(options.topic);
   if (cmd === "setup") {
     requireManager(i);
     const { feed, logs: reports = null, moderators = "owner" } = options;
@@ -1897,6 +1950,15 @@ export default {
         "The bot token or encryption key is missing or invalid. Ask the operator to check Cloudflare secrets.",
       );
     const button = i.type === 3 && i.message?.author?.id === e.APPLICATION_ID;
+    if (
+      button &&
+      /^tutorial:(members|moderators|setup)$/.test(i.data.custom_id)
+    )
+      return Response.json({
+        type: 7,
+        data: tutorialPage(i.data.custom_id.split(":")[1]),
+      });
+
     if (button && /^report:[0-9]+$/.test(i.data.custom_id)) {
       const n = i.data.custom_id.split(":")[1];
       return Response.json({

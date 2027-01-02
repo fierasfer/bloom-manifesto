@@ -23,7 +23,7 @@ The deployed Worker needs these bindings in Cloudflare **Settings → Variables 
 | INTERACTIONS_URL | HTTPS URL ending in /interactions |
 | DB | D1 binding configured separately under Bindings |
 
-The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers eighteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
+The two-minute cron checks for expired data and initializes Discord after the token is supplied. It looks up the application verification key, configures the endpoint if blank and registers nineteen guild commands. It stops setup if there is a different endpoint or unrelated command names. Invite the app to the server first. Scheduled changes can take time to propagate. Keep the Gateway process stopped. Run /setup as a server manager using the channel instructions below.
 
 The Worker verifies signatures and timestamps and rejects duplicate action IDs. Confirmation tickets are single-use and valid for 60 seconds. D1 stores encrypted authors with a 30-day access cutoff and scheduled cleanup. Ordinary SQL updates and deletes of audit entries are blocked by triggers. Account administrators with database and deployment control remain trusted. Do not log request bodies or webhook URLs.
 
@@ -51,6 +51,7 @@ Existing feeds, counters, encrypted identities, reports and audit records are pr
 
 | Command | Use |
 |---|---|
+| /tutorial | Private walkthrough of member actions, moderation and server setup, with three navigation buttons. |
 | /self-delete number:… | Privately confirm deletion of your own confession, reply or poll while your author link is still verifiable (up to 30 days). Erases the stored author link and deletes the Discord message. Other members' replies are not deleted. |
 | /word-filter values:word \| phrase | Set up to 50 case-insensitive blocked words/phrases (40 characters each). Use off to clear; omit values to view. Matches whole words/phrases, with Unicode normalization and punctuation separation. Applied to new confessions, replies, poll questions and choices. |
 | /panel channel:… | Repair or move the single Confess panel to the bottom of a configured feed. By default, use the current feed or primary. The bot automatically replaces the panel after a new top-level post. |

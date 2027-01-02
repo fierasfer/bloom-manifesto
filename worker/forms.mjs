@@ -100,6 +100,15 @@ export const commands = [
       required: false,
     },
   ]),
+  cmd("tutorial", "Learn how to use, moderate or set up Better Confessions", [
+    string("topic", "Choose a tutorial section", false, {
+      choices: [
+        choice("Members", "members"),
+        choice("Moderators", "moderators"),
+        choice("Server setup", "setup"),
+      ],
+    }),
+  ]),
   cmd("privacy", "See who can access your identity and for how long"),
   cmd("audit", "Review public identity check receipts", [
     string("before", "Audit ID cursor", false, { max_length: 19 }),

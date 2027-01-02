@@ -246,7 +246,7 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
   const cron = async () =>
     assert.equal(await (await mf.dispatchFetch(base + "/cron")).text(), "ok");
   await cron();
-  assert.equal(commands.length, 18);
+  assert.equal(commands.length, 19);
   async function signed(payload, age = 0) {
     const timestamp = String(Math.floor(Date.now() / 1000) - age);
     const body = JSON.stringify(payload);
@@ -777,6 +777,29 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       );
     },
   );
+  await t.test("private tutorial pages and in-place navigation", async () => {
+    const first = await run("tutorial", {}, "reader");
+    assert.match(first.content, /Better Confessions · Members/);
+    assert.match(first.content, /self-delete/);
+    assert.match(first.content, /30 days/);
+    assert.equal(first.components[0].components.length, 3);
+    const setup = await run("tutorial", { topic: "setup" }, "reader");
+    assert.match(setup.content, /Create Public Threads/);
+    const response = await (
+      await signed({
+        id: "tutorial-button",
+        type: 3,
+        application_id: "bot",
+        guild_id: "guild",
+        member: { user: { id: "reader" }, roles: [] },
+        message: { author: { id: "bot" } },
+        data: { custom_id: "tutorial:moderators" },
+      })
+    ).json();
+    assert.equal(response.type, 7);
+    assert.match(response.data.content, /Better Confessions · Moderators/);
+    assert.match(response.data.content, /public notice/);
+  });
   await t.test("word filter and one persistent panel per feed", async () => {
     const old = (
       await db
