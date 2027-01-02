@@ -193,15 +193,22 @@ async function reserve(e, k, ttl, v = "") {
     ttl,
   );
 }
-async function cooldown(e, g, user, action) {
+async function cooldown(e, g, user, action, channelId) {
+  const publishing = action === "publish";
+  if (publishing)
+    check(channelId, "Could not identify the confession channel.");
   const k = hex(
     await crypto.subtle.sign(
       "HMAC",
       await derive(e, "limits"),
-      text([g, user, action].join(":")),
+      text(
+        (publishing ? [g, user, action, channelId] : [g, user, action]).join(
+          ":",
+        ),
+      ),
     ),
   );
-  if (!(await reserve(e, k, action === "publish" ? 60 : 30))) {
+  if (!(await reserve(e, k, publishing ? 5 : 30))) {
     const row = await one(
       e,
       "SELECT expires-unixepoch() AS seconds FROM transient WHERE k=?",
@@ -212,7 +219,7 @@ async function cooldown(e, g, user, action) {
         Math.max(1, row?.seconds ?? 1) +
         "s before " +
         {
-          publish: "posting another confession or reply.",
+          publish: "posting another confession or reply in this channel.",
           report: "sending another report.",
           check: "checking another identity.",
         }[action],
@@ -811,7 +818,9 @@ export async function handle(e, i) {
         "Categories changed. Reopen /confess and choose a valid category.",
       );
     }
-    await cooldown(e, g, u, "publish");
+    // A public thread has the same ID as its root message, so the
+    // cooldown is scoped to the actual destination even before thread creation.
+    await cooldown(e, g, u, "publish", root?.msg ?? feed);
     await dedupe(e, g, u, body);
     if (root) feed = await replyThread(e, g, root);
     // Atomic server-wide counter: IDs persist, including gaps after failed sends.

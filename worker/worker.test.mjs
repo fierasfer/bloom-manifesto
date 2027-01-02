@@ -634,6 +634,80 @@ test("Cloudflare runtime with D1 and simulated Discord", async (t) => {
       );
     },
   );
+  await t.test(
+    "five-second posting cooldown is scoped to each channel or thread",
+    async () => {
+      assert.match(
+        (await run("feeds", { action: "add", channel: "feed2" })).content,
+        /Added/,
+      );
+      const author = "channel-limit-author";
+      const submit = (custom_id, value) => ({
+        type: 5,
+        data: {
+          custom_id,
+          components: [
+            { component: { custom_id: "category", values: ["Hockey"] } },
+            { component: { custom_id: "body", value } },
+          ],
+        },
+      });
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            author,
+            submit("confess:feed", "First distinct post"),
+          )
+        ).content,
+        /Posted/,
+      );
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            author,
+            submit("confess:feed", "Second distinct post"),
+          )
+        ).content,
+        /Please wait [1-5]s.*this channel/,
+      );
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            author,
+            submit("confess:feed2", "Different feed post"),
+          )
+        ).content,
+        /Posted/,
+      );
+      assert.match(
+        (await run("", {}, author, submit("reply:2", "Different thread reply")))
+          .content,
+        /Posted/,
+      );
+      assert.match(
+        (await run("", {}, author, submit("reply:2", "Rapid follow-up reply")))
+          .content,
+        /Please wait [1-5]s.*this channel/,
+      );
+      assert.match(
+        (
+          await run(
+            "",
+            {},
+            "different-author",
+            submit("confess:feed", "Other member posts freely"),
+          )
+        ).content,
+        /Posted/,
+      );
+    },
+  );
 });
 
 import { validate } from "./index.mjs";
